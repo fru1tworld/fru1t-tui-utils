@@ -303,13 +303,23 @@ impl Repository {
             self.add_untracked(&mut changes)?;
             changes.sort_by(|left, right| left.path.cmp(&right.path));
         }
+        let (additions, deletions) = self.change_totals(&comparison, &changes)?;
+        Ok(Snapshot {
+            additions,
+            deletions,
+            comparison,
+            changes,
+        })
+    }
+
+    fn change_totals(&self, comparison: &Comparison, changes: &[Change]) -> Result<(u64, u64)> {
         let untracked: HashSet<_> = changes
             .iter()
             .filter(|change| change.status == ChangeStatus::Untracked)
             .map(|change| change.path.as_path())
             .collect();
         let stats = Self::checked(
-            self.diff_command(&comparison)
+            self.diff_command(comparison)
                 .args(["--numstat", "-z", "--"])
                 .output()?,
         )?;
@@ -320,12 +330,7 @@ impl Repository {
             additions += added;
             deletions += deleted;
         }
-        Ok(Snapshot {
-            additions,
-            deletions,
-            comparison,
-            changes,
-        })
+        Ok((additions, deletions))
     }
 
     fn add_untracked(&self, changes: &mut Vec<Change>) -> Result<()> {
