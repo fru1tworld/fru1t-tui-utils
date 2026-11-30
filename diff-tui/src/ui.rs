@@ -152,7 +152,13 @@ fn draw_file_list(frame: &mut Frame, app: &mut App, area: Rect, empty_message: O
     } else {
         format!(" 파일 /{} ", escape_controls(&app.query))
     };
-    let block = panel(&title, true);
+    let summary = Line::from(vec![
+        Span::raw(format!(" 변경 파일 {}개  ", app.snapshot.changes.len())),
+        format!("+{}", app.snapshot.additions).green(),
+        Span::raw(" "),
+        format!("-{} ", app.snapshot.deletions).red(),
+    ]);
+    let block = panel(&title, true).title_bottom(summary);
     if let Some(message) = empty_message {
         frame.render_widget(Paragraph::new(message).block(block), area);
         return;
@@ -493,6 +499,8 @@ mod tests {
             Mode::Working,
             TestFiles::Hidden,
             Snapshot {
+                additions: 0,
+                deletions: 0,
                 comparison: Comparison::Unstaged,
                 changes: vec![],
             },

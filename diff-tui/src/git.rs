@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs,
     io::ErrorKind,
@@ -144,6 +145,8 @@ fn collapse_move(old: &str, new: &str) -> String {
 pub struct ChangeIndex(pub usize);
 
 pub struct Snapshot {
+    pub additions: u64,
+    pub deletions: u64,
     pub comparison: Comparison,
     pub changes: Vec<Change>,
 }
@@ -300,7 +303,26 @@ impl Repository {
             self.add_untracked(&mut changes)?;
             changes.sort_by(|left, right| left.path.cmp(&right.path));
         }
+        let untracked: HashSet<_> = changes
+            .iter()
+            .filter(|change| change.status == ChangeStatus::Untracked)
+            .map(|change| change.path.as_path())
+            .collect();
+        let stats = Self::checked(
+            self.diff_command(&comparison)
+                .args(["--numstat", "-z", "--"])
+                .output()?,
+        )?;
+        let (mut additions, mut deletions) = line_totals(&stats, &untracked)?;
+        for path in untracked {
+            let stats = self.untracked_diff(path, &["--numstat", "-z"])?;
+            let (added, deleted) = line_totals(&stats, &HashSet::new())?;
+            additions += added;
+            deletions += deleted;
+        }
         Ok(Snapshot {
+            additions,
+            deletions,
             comparison,
             changes,
         })
@@ -369,24 +391,30 @@ impl Repository {
     }
 
     fn untracked_patch(&self, change: &Change, whitespace: Whitespace) -> Result<Vec<DiffLine>> {
+        let mut args = vec!["--patch", "--unified=3"];
+        args.extend(whitespace.diff_arg());
+        let bytes = self.untracked_diff(&change.path, &args)?;
+        Ok(parse_patch(&String::from_utf8_lossy(&bytes)))
+    }
+
+    fn untracked_diff(&self, path: &Path, args: &[&str]) -> Result<Vec<u8>> {
         let output = self
             .command()
             .args(["diff", "--no-index"])
             .args(PLAIN_DIFF_ARGS)
-            .args(["--patch", "--unified=3"])
-            .args(whitespace.diff_arg())
+            .args(args)
             .args(["--", "/dev/null"])
-            .arg(&change.path)
+            .arg(path)
             .output()
             .context("추적하지 않는 파일의 diff를 읽을 수 없습니다")?;
         let identical_or_different = matches!(output.status.code(), Some(0 | 1));
         ensure!(
             identical_or_different,
             "추적하지 않는 파일을 읽을 수 없습니다: {}: {}",
-            change.label(),
+            escape_controls(&path.to_string_lossy()),
             stderr_message(&output)
         );
-        Ok(parse_patch(&String::from_utf8_lossy(&output.stdout)))
+        Ok(output.stdout)
     }
 
     pub fn sources(&self, snapshot: &Snapshot, change: &Change) -> Result<Sources> {
@@ -493,6 +521,34 @@ fn decode_path(bytes: &[u8]) -> Result<OsString> {
     Ok(String::from_utf8(bytes.to_vec())
         .context("Git 경로가 올바른 UTF-8이 아닙니다")?
         .into())
+}
+
+fn line_totals(bytes: &[u8], excluded: &HashSet<&Path>) -> Result<(u64, u64)> {
+    let mut additions = 0;
+    let mut deletions = 0;
+    let mut records = bytes.split(|byte| *byte == 0);
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            ensure!(records.next().is_none(), "git diff --numstat 항목이 비어 있습니다");
+            break;
+        }
+        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let added = fields.next().context("추가 줄 수가 없습니다")?;
+        let deleted = fields.next().context("삭제 줄 수가 없습니다")?;
+        let name = fields.next().context("변경 파일 경로가 없습니다")?;
+        let path = if name.is_empty() {
+            next_path(&mut records, "이름 변경 원본 경로가 없습니다")?;
+            next_path(&mut records, "이름 변경 대상 경로가 없습니다")?
+        } else {
+            PathBuf::from(decode_path(name)?)
+        };
+        if excluded.contains(path.as_path()) || (added == b"-" && deleted == b"-") {
+            continue;
+        }
+        additions += std::str::from_utf8(added)?.parse::<u64>()?;
+        deletions += std::str::from_utf8(deleted)?.parse::<u64>()?;
+    }
+    Ok((additions, deletions))
 }
 
 fn parse_changes(bytes: &[u8]) -> Result<Vec<Change>> {
