@@ -124,17 +124,21 @@ export async function del(alias: string | undefined, { dataFile, config }: Conte
   }));
 }
 
+async function missingBookmarkPaths(bookmarks: readonly Bookmark[]): Promise<Set<string>> {
+  const directories = await Promise.all(bookmarks.map(({ path }) => isDirectory(path)));
+  return new Set(bookmarks.filter((_, index) => !directories[index]).map(({ path }) => path));
+}
+
 export async function gc({ dataFile }: Context): Promise<string> {
   return updateBookmarks(dataFile, async (bookmarks) => {
-    const exists = await Promise.all(bookmarks.map(({ path }) => isDirectory(path)));
-    const byExistence = Map.groupBy(bookmarks, (_, index) => exists[index] ?? false);
-    const missing = byExistence.get(false) ?? [];
+    const missingPaths = await missingBookmarkPaths(bookmarks);
+    const missing = bookmarks.filter(({ path }) => missingPaths.has(path));
     if (missing.length === 0) {
       return { message: "No invalid bookmarks found. All directories exist." };
     }
 
     return {
-      nextBookmarks: byExistence.get(true) ?? [],
+      nextBookmarks: bookmarks.filter(({ path }) => !missingPaths.has(path)),
       message: [
         `Found ${missing.length} invalid bookmark(s):\n`,
         formatBookmarks(missing),
@@ -224,8 +228,7 @@ export async function list({ order = "utf8", filter }: ListOptions, { dataFile }
     filter === undefined ? bookmarks : bookmarks.filter((bookmark) => matchesFilter(bookmark, filter));
   if (shown.length === 0) return `No bookmarks match '${filter}'.`;
 
-  const exists = await Promise.all(shown.map(({ path }) => isDirectory(path)));
-  const missingPaths = new Set(shown.filter((_, index) => !exists[index]).map(({ path }) => path));
+  const missingPaths = await missingBookmarkPaths(shown);
   const body = formatBookmarks(sortBookmarks(shown, order), (path) => missingPaths.has(path));
   return `Bookmarks (${LIST_ORDER_HEADERS[order]}):\n\n${body}`;
 }
