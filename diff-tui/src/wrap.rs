@@ -34,6 +34,7 @@ pub struct Code {
 #[derive(Clone, Debug)]
 struct Token {
     spans: Vec<Span<'static>>,
+    range: Range<usize>,
     width: usize,
     whitespace: bool,
 }
@@ -139,7 +140,8 @@ impl Code {
                 Token {
                     spans,
                     width: text[range.clone()].width(),
-                    whitespace: text[range].chars().all(char::is_whitespace),
+                    whitespace: text[range.clone()].chars().all(char::is_whitespace),
+                    range,
                 }
             })
             .collect();
@@ -151,16 +153,37 @@ impl Code {
         let mut lines = Vec::new();
         let mut spans = Vec::new();
         let mut used = 0;
-        let mut has_code = false;
         for token in &self.tokens {
-            if !token.whitespace && has_code && used + token.width > width {
-                lines.push(Line::from(std::mem::take(&mut spans)));
-                used = 0;
-                has_code = false;
+            if used + token.width <= width {
+                spans.extend(token.spans.iter().cloned());
+                used += token.width;
+                continue;
             }
-            spans.extend(token.spans.iter().cloned());
-            used += token.width;
-            has_code |= !token.whitespace;
+            if !token.whitespace && token.width <= width {
+                lines.push(Line::from(std::mem::take(&mut spans)));
+                spans.extend(token.spans.iter().cloned());
+                used = token.width;
+                continue;
+            }
+
+            let mut style_index = 0;
+            let mut style_end = token.spans[0].content.len();
+            for (offset, grapheme) in self.text[token.range.clone()].grapheme_indices(true) {
+                while offset >= style_end {
+                    style_index += 1;
+                    style_end += token.spans[style_index].content.len();
+                }
+                let cells = grapheme.width();
+                if used > 0 && used + cells > width {
+                    lines.push(Line::from(std::mem::take(&mut spans)));
+                    used = 0;
+                }
+                spans.push(Span::styled(
+                    grapheme.to_owned(),
+                    token.spans[style_index].style,
+                ));
+                used += cells;
+            }
         }
         if !spans.is_empty() || lines.is_empty() {
             lines.push(Line::from(spans));
@@ -328,7 +351,7 @@ mod tests {
             Span::styled("Id = \"hello", Style::new().green()),
             Span::styled(" world\" ?: fallbackValue", Style::new().blue()),
         ]);
-        let lines = code.wrap(12);
+        let lines = code.wrap(13);
         assert_eq!(lines.iter().map(text).collect::<String>(), source);
         for token in ["requestId", "\"hello world\"", "?:", "fallbackValue"] {
             assert!(
@@ -345,23 +368,42 @@ mod tests {
     }
 
     #[test]
-    fn preserves_unicode_graphemes_numbers_and_overlong_tokens() {
+    fn splits_overlong_tokens_and_preserves_graphemes() {
         let code = Code::plain("합계금액 cafe\u{301} 👩‍💻 12.25e-3 veryLongIdentifier");
-        let lines = code.wrap(7);
+        let lines = code.wrap(8);
         assert_eq!(lines.iter().map(text).collect::<String>(), code.text);
-        for token in [
-            "합계금액",
-            "cafe\u{301}",
-            "👩‍💻",
-            "12.25e-3",
-            "veryLongIdentifier",
-        ] {
+        for token in ["cafe\u{301}", "👩‍💻", "12.25e-3"] {
             assert!(
                 lines.iter().any(|line| text(line).contains(token)),
                 "{token}"
             );
         }
-        assert!(lines.iter().any(|line| line.width() > 7));
+        assert!(lines.iter().all(|line| line.width() <= 8));
         assert_eq!(Code::plain("").wrap(0).len(), 1);
+    }
+
+    #[test]
+    fn wraps_highlighted_korean_description_within_the_pane() {
+        let prefix = "        \"사이클 규칙에 없는 슬롯의 ";
+        let suffix = "통과 기준(0~100). 출력\"";
+        let code = Code::styled(vec![
+            Span::styled(prefix, Style::new().green()),
+            Span::styled(suffix, Style::new().yellow()),
+        ]);
+        let lines = code.wrap_indented(23, 0, IndentGuides::Hidden);
+        assert!(lines.iter().all(|line| line.width() <= 23));
+        assert_eq!(lines.iter().map(text).collect::<String>(), code.text);
+        for (style, expected) in [
+            (Style::new().green(), prefix),
+            (Style::new().yellow(), suffix),
+        ] {
+            let actual: String = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.style == style)
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }
