@@ -3,8 +3,8 @@ use two_face::theme::EmbeddedThemeName;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Appearance {
-    #[default]
     Dark,
+    #[default]
     Light,
 }
 
