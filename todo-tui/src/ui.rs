@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, List, ListItem, Paragraph},
 };
 use tui_kit::input::{input_box, input_cursor};
-use tui_kit::layout::{KeyHint, centered_rect, key_hint_lines, render_if_too_small};
+use tui_kit::layout::{KeyHint, centered_rect, help_panel, key_hint_lines, render_if_too_small};
 use tui_kit::mode::Mode;
 use unicode_width::UnicodeWidthStr;
 
@@ -44,46 +44,46 @@ const KEY_HINTS: &[&[KeyHint]] = &[
     ],
 ];
 
-pub(crate) fn render(f: &mut Frame, app: &mut App) {
-    if render_if_too_small(f, MIN_SIZE, "터미널을 40 x 10 이상으로 늘려 주세요") {
+pub(crate) fn render(frame: &mut Frame, app: &mut App) {
+    if render_if_too_small(frame, MIN_SIZE, "터미널을 40 x 10 이상으로 늘려 주세요") {
         return;
     }
-    let area = f.area();
-    let inner = area.width.saturating_sub(2);
+    let area = frame.area();
+    let hints = key_hint_lines(KEY_HINTS, area.width.saturating_sub(2));
     let bottom_height = match app.mode {
         Mode::Insert => 3,
-        Mode::Normal => key_hint_lines(KEY_HINTS, inner).len() as u16 + 3,
+        Mode::Normal => hints.len() as u16 + 3,
     };
 
-    let [top, mid, bot] = Layout::vertical([
+    let [header, list_area, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
         Constraint::Length(bottom_height),
     ])
     .areas(area);
 
-    f.render_widget(title_bar(app), top);
-    f.render_stateful_widget(todo_list(app, mid.width), mid, &mut app.list_state);
+    frame.render_widget(title_bar(app), header);
+    frame.render_stateful_widget(todo_list(app, list_area.width), list_area, &mut app.list_state);
     match app.mode {
-        Mode::Insert => f.render_widget(
-            input_box("새 할 일 · Enter 추가 · Esc 명령모드", &app.input, bot),
-            bot,
+        Mode::Insert => frame.render_widget(
+            input_box("새 할 일 · Enter 추가 · Esc 명령모드", &app.input, footer),
+            footer,
         ),
-        Mode::Normal => f.render_widget(help_panel(app, inner), bot),
+        Mode::Normal => frame.render_widget(help_panel(hints, &app.status), footer),
     }
 
     let active_input = if let Some(popup) = &app.popup {
-        let area = centered_rect(70, popup.kind.height(), f.area());
-        f.render_widget(Clear, area);
-        f.render_widget(input_box(popup.kind.label(), &popup.input, area), area);
+        let area = centered_rect(70, popup.kind.height(), frame.area());
+        frame.render_widget(Clear, area);
+        frame.render_widget(input_box(popup.kind.label(), &popup.input, area), area);
         Some((area, &popup.input))
     } else if app.mode == Mode::Insert {
-        Some((bot, &app.input))
+        Some((footer, &app.input))
     } else {
         None
     };
     if let Some((area, input)) = active_input {
-        f.set_cursor_position(input_cursor(area, input));
+        frame.set_cursor_position(input_cursor(area, input));
     }
 }
 
@@ -126,16 +126,6 @@ fn todo_list(app: &App, width: u16) -> List<'static> {
         )
         .highlight_style(Style::new().reversed().bold())
         .highlight_symbol("▶ ")
-}
-
-fn help_panel(app: &App, inner_width: u16) -> Paragraph<'static> {
-    let mut lines = key_hint_lines(KEY_HINTS, inner_width);
-    lines.push(Line::from(app.status.clone().yellow()));
-    Paragraph::new(lines).block(
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(" 안내 "),
-    )
 }
 
 fn todo_item(app: &App, todo: &Todo, width: usize) -> ListItem<'static> {

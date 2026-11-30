@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, List, ListItem, Paragraph},
 };
 use tui_kit::input::{input_box, input_cursor};
-use tui_kit::layout::{KeyHint, centered_rect, key_hint_lines, render_if_too_small};
+use tui_kit::layout::{KeyHint, centered_rect, help_panel, key_hint_lines, render_if_too_small};
 use tui_kit::mode::Mode;
 use unicode_width::UnicodeWidthStr;
 
@@ -63,7 +63,7 @@ pub(crate) fn render(frame: &mut Frame, app: &mut App) {
             ),
             bottom,
         ),
-        Mode::Normal => frame.render_widget(help_panel(app, hints), bottom),
+        Mode::Normal => frame.render_widget(help_panel(hints, &app.status), bottom),
     }
 
     let focused_input = if let Some(dialog) = &app.edit_dialog {
@@ -196,13 +196,4 @@ fn entry_item(entry: &TilEntry, width: usize, is_last: bool) -> ListItem<'static
         })
         .collect::<Vec<_>>();
     ListItem::new(lines)
-}
-
-fn help_panel(app: &App, mut lines: Vec<Line<'static>>) -> Paragraph<'static> {
-    lines.push(Line::from(app.status.clone().yellow()));
-    Paragraph::new(lines).block(
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(" 안내 "),
-    )
 }

@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::Stylize,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, BorderType, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -66,6 +66,16 @@ pub fn key_hint_lines(groups: &[&[KeyHint]], width: u16) -> Vec<Line<'static>> {
         lines.push(Line::default());
     }
     lines
+}
+
+/// Displays wrapped key hints followed by the current status.
+pub fn help_panel(mut hints: Vec<Line<'static>>, status: &str) -> Paragraph<'static> {
+    hints.push(Line::from(status.to_owned().yellow()));
+    Paragraph::new(hints).block(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" 안내 "),
+    )
 }
 
 #[cfg(test)]
