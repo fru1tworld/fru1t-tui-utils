@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
-    style::Stylize,
+    style::{Color, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Paragraph},
 };
@@ -69,8 +69,12 @@ pub fn key_hint_lines(groups: &[&[KeyHint]], width: u16) -> Vec<Line<'static>> {
 }
 
 /// Displays wrapped key hints followed by the current status.
-pub fn help_panel(mut hints: Vec<Line<'static>>, status: &str) -> Paragraph<'static> {
-    hints.push(Line::from(status.to_owned().yellow()));
+pub fn help_panel(
+    mut hints: Vec<Line<'static>>,
+    status: &str,
+    status_color: Color,
+) -> Paragraph<'static> {
+    hints.push(Line::from(status.to_owned().fg(status_color)));
     Paragraph::new(hints).block(
         Block::bordered()
             .border_type(BorderType::Rounded)

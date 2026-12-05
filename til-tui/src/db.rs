@@ -1,13 +1,15 @@
 use std::path::Path;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use tui_kit::sqlite;
 
+use crate::appearance::Appearance;
 use crate::domain::{EntryId, TilEntry, validate_content};
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[sqlite::Migration] = &[create_entries];
+const MIGRATIONS: &[sqlite::Migration] = &[create_entries, create_settings];
+const APPEARANCE_KEY: &str = "appearance";
 
 pub(crate) struct SqliteTilRepository {
     connection: Connection,
@@ -38,6 +40,27 @@ impl SqliteTilRepository {
 
     pub(crate) fn data_version(&self) -> Result<i64> {
         Ok(sqlite::data_version(&self.connection)?)
+    }
+
+    pub(crate) fn appearance(&self) -> Result<Option<Appearance>> {
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [APPEARANCE_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref().and_then(Appearance::from_label))
+    }
+
+    pub(crate) fn save_appearance(&self, appearance: Appearance) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [APPEARANCE_KEY, appearance.label()],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn entries_on(&self, date: NaiveDate) -> Result<Vec<TilEntry>> {
@@ -180,6 +203,15 @@ fn create_entries(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn create_settings(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE settings (
+            key    TEXT PRIMARY KEY,
+            value  TEXT NOT NULL
+        );",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +282,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["월요일", "일요일"]
         );
+    }
+
+    #[test]
+    fn appearance_round_trips_and_overwrites() {
+        let repository = repository();
+        assert_eq!(repository.appearance().unwrap(), None);
+        repository.save_appearance(Appearance::Light).unwrap();
+        assert_eq!(repository.appearance().unwrap(), Some(Appearance::Light));
+        repository.save_appearance(Appearance::Dark).unwrap();
+        assert_eq!(repository.appearance().unwrap(), Some(Appearance::Dark));
     }
 }

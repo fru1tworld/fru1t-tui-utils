@@ -8,6 +8,7 @@ use tui_kit::mode::Mode;
 use tui_kit::undo::UndoHistory;
 
 use crate::action::{Action, Flow};
+use crate::appearance::Appearance;
 use crate::db::SqliteTilRepository;
 use crate::domain::{EntryId, TilEntry, validate_content};
 use crate::error::{Error, Result};
@@ -71,6 +72,7 @@ pub(crate) struct App {
     pub(crate) input: Input,
     pub(crate) edit_dialog: Option<EditDialog>,
     pub(crate) status: String,
+    pub(crate) appearance: Appearance,
     collapsed_dates: HashSet<NaiveDate>,
     undo_history: UndoHistory<UndoOperation>,
     data_version: i64,
@@ -79,6 +81,7 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(repository: SqliteTilRepository) -> Result<Self> {
         let today = Local::now().date_naive();
+        let appearance = repository.appearance()?.unwrap_or_default();
         let mut app = Self {
             repository,
             selected_date: today,
@@ -89,6 +92,7 @@ impl App {
             input: Input::default(),
             edit_dialog: None,
             status: String::new(),
+            appearance,
             collapsed_dates: HashSet::new(),
             undo_history: UndoHistory::new(UNDO_LIMIT),
             data_version: 0,
@@ -124,6 +128,7 @@ impl App {
             Action::BrowseWeek(offset) => self.browse_week(offset)?,
             Action::MoveEntryByDays(offset) => self.move_selected_entry_by_days(offset)?,
             Action::BrowseToday => self.browse_today()?,
+            Action::ToggleAppearance => self.toggle_appearance(),
             Action::OpenEdit => self.open_edit_dialog(),
             Action::Delete => self.delete_selected_entry()?,
             Action::Undo => self.undo()?,
@@ -140,6 +145,15 @@ impl App {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    fn toggle_appearance(&mut self) {
+        self.appearance = self.appearance.toggled();
+        let name = self.appearance.display_name();
+        self.status = match self.repository.save_appearance(self.appearance) {
+            Ok(()) => format!("{name} 테마"),
+            Err(error) => format!("{name} 테마 · 저장 실패: {error}"),
+        };
     }
 
     pub(crate) fn is_collapsed(&self, date: NaiveDate) -> bool {
@@ -486,6 +500,20 @@ mod tests {
     fn select_date(app: &mut App, date: NaiveDate) {
         app.selected_date = date;
         app.refresh(Some(RowKey::Date(date))).unwrap();
+    }
+
+    #[test]
+    fn toggling_appearance_persists_for_the_next_launch() {
+        let mut app = App::new(SqliteTilRepository::in_memory()).unwrap();
+        assert_eq!(app.appearance, Appearance::Dark);
+
+        app.apply(Action::ToggleAppearance).unwrap();
+
+        assert_eq!(app.appearance, Appearance::Light);
+        assert_eq!(
+            app.repository.appearance().unwrap(),
+            Some(Appearance::Light)
+        );
     }
 
     #[test]

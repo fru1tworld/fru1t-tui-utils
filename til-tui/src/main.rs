@@ -1,5 +1,6 @@
 mod action;
 mod app;
+mod appearance;
 mod cli;
 mod db;
 mod domain;

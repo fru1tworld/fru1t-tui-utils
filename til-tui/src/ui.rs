@@ -29,6 +29,7 @@ const KEY_HINTS: &[&[KeyHint]] = &[
         ("↑↓", "선택"),
         ("←→", "주 이동"),
         ("t", "오늘"),
+        ("T", "테마"),
         ("Enter", "접기/펼치기"),
         ("Shift+←→", "기록 날짜 이동"),
         ("q", "종료"),
@@ -63,7 +64,7 @@ pub(crate) fn render(frame: &mut Frame, app: &mut App) {
             ),
             bottom,
         ),
-        Mode::Normal => frame.render_widget(help_panel(hints, &app.status), bottom),
+        Mode::Normal => frame.render_widget(help_panel(hints, &app.status, app.appearance.palette().status), bottom),
     }
 
     let focused_input = if let Some(dialog) = &app.edit_dialog {
@@ -96,8 +97,9 @@ fn title(app: &App) -> Paragraph<'static> {
         app.selected_date.to_string()
     };
     let week = app.calendar_week();
+    let palette = app.appearance.palette();
     Paragraph::new(Line::from(vec![
-        " TIL ".cyan().bold(),
+        " TIL ".fg(palette.accent).bold(),
         app.mode.badge(),
         Span::raw(" "),
         format!(
@@ -106,10 +108,15 @@ fn title(app: &App) -> Paragraph<'static> {
             week.start().format("%m.%d"),
             week.end().format("%m.%d")
         )
-        .cyan()
+        .fg(palette.accent)
         .bold()
         .reversed(),
-        format!(" 선택 {selected_date} · {}개", app.week_entry_count()).dim(),
+        format!(
+            " 선택 {selected_date} · {}개 · [{}]",
+            app.week_entry_count(),
+            app.appearance.display_name()
+        )
+        .dim(),
     ]))
     .block(Block::bordered().border_type(BorderType::Rounded))
 }
@@ -163,12 +170,13 @@ fn date_item(app: &App, group_index: usize) -> ListItem<'static> {
         Weekday::Sun => "일",
     };
     let heading = format!("{caret} {} ({weekday}){today}", group.date);
+    let palette = app.appearance.palette();
     let heading = if is_today {
-        heading.yellow().bold()
+        heading.fg(palette.today).bold()
     } else if group.entries.is_empty() {
         heading.dim()
     } else {
-        heading.cyan().bold()
+        heading.fg(palette.accent).bold()
     };
     ListItem::new(Line::from(vec![
         heading,

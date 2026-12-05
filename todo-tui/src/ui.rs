@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    style::{Style, Stylize},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, List, ListItem, Paragraph},
 };
@@ -63,13 +63,17 @@ pub(crate) fn render(frame: &mut Frame, app: &mut App) {
     .areas(area);
 
     frame.render_widget(title_bar(app), header);
-    frame.render_stateful_widget(todo_list(app, list_area.width), list_area, &mut app.list_state);
+    frame.render_stateful_widget(
+        todo_list(app, list_area.width),
+        list_area,
+        &mut app.list_state,
+    );
     match app.mode {
         Mode::Insert => frame.render_widget(
             input_box("새 할 일 · Enter 추가 · Esc 명령모드", &app.input, footer),
             footer,
         ),
-        Mode::Normal => frame.render_widget(help_panel(hints, &app.status), footer),
+        Mode::Normal => frame.render_widget(help_panel(hints, &app.status, Color::Yellow), footer),
     }
 
     let active_input = if let Some(popup) = &app.popup {
