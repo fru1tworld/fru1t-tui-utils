@@ -12,6 +12,7 @@ Rust 앱은 루트 Cargo workspace로 묶여 있고, `tp-cli`는 pnpm으로 관�
 | [`todo-tui`](./todo-tui) | TUI (Rust) | 프로젝트 탭과 3뎁스 하위 목표를 지원하는 vim 스타일 할 일 앱 |
 | [`til-tui`](./til-tui) | TUI (Rust) | 오늘 배운 내용을 주 단위로 쌓는 터미널 메모장 |
 | [`diff-tui`](./diff-tui) | TUI (Rust) | 테스트를 숨기고 현재 변경이나 두 브랜치의 Git diff를 탐색하는 리뷰 도구 |
+| [`pr-tui`](./pr-tui) | TUI (Rust) | 내가 연 GitHub PR을 전체, 조직, 레포 범위로 골라 스택, 코멘트, 미해결 스레드, PR 사이의 참조와 함께 보는 화면 |
 | [`tp-cli`](./tp-cli) | CLI (TypeScript) | 디렉터리를 북마크하고 한 번에 이동하는 `tp` 명령 |
 | [`tui-kit`](./tui-kit) | 라이브러리 (Rust) | Rust TUI 앱이 함께 쓰는 터미널 세션, 입력창, 키 안내, SQLite, 클립보드, undo |
 

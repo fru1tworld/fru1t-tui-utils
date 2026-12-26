@@ -1,0 +1,5 @@
+# pr-tui 설정 예시. ~/.config/pr-tui/config.toml 로 복사해 고쳐 씁니다.
+# 파일이 없어도 동작합니다.
+
+# 사람으로 치지 않는 User 타입 봇 계정. GitHub App(Bot 타입)은 자동으로 빠진다.
+bot_logins = ["some-ci-bot"]
