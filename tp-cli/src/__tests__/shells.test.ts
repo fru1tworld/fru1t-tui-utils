@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { execa } from "execa";
 import { CD_DIRECTIVE_PREFIX } from "../commands.ts";
 import { shellInit, shellScriptFile } from "../shell.ts";
 import { type Shell, SUPPORTED_SHELLS } from "../usage.ts";
-import { assertRejects } from "./helpers.ts";
+import { assertIncludes, assertRejects, useSandbox } from "./helpers.ts";
 
 const wrapperPath = (shell: Shell) => fileURLToPath(shellScriptFile(shell));
 
@@ -60,4 +61,105 @@ describe("shell wrappers", () => {
     const { stdout } = await execa("bash", ["-c", script, "tp-wrapper-test", wrapperPath("bash")]);
     assert.equal(stdout, "[app/src/][add ]");
   });
+});
+
+describe("tp - in shell wrappers", () => {
+  const sandbox = useSandbox();
+
+  // Shell flags that skip user startup files, and the script arguments after them
+  function command(shell: Shell, lines: readonly string[], ...args: string[]): [string, string[]] {
+    const script = lines.join("\n");
+    switch (shell) {
+      case "bash":
+        return ["bash", ["-c", script, "tp-wrapper-test", ...args]];
+      case "zsh":
+        return ["zsh", ["-f", "-c", script, "tp-wrapper-test", ...args]];
+      case "fish":
+        return ["fish", ["--no-config", "-c", script, ...args]];
+      case "nu":
+        return ["nu", ["--no-config-file", "-c", script]];
+    }
+  }
+
+  // Nushell's source takes a constant path, so paths are written into its script
+  const roundTrip = (shell: Shell, start: string): [string, string[]] => {
+    const wrapper = wrapperPath(shell);
+    switch (shell) {
+      case "bash":
+      case "zsh":
+        return command(
+          shell,
+          ['source "$1"', 'cd "$2"', "tp there", "tp -", "pwd", "tp -", "pwd"],
+          wrapper,
+          start,
+        );
+      case "fish":
+        return command(
+          shell,
+          ["source $argv[1]", "cd $argv[2]", "tp there", "tp -", "pwd", "tp -", "pwd"],
+          wrapper,
+          start,
+        );
+      case "nu":
+        return command(shell, [
+          `source ${JSON.stringify(wrapper)}`,
+          `cd ${JSON.stringify(start)}`,
+          "tp there",
+          "tp -",
+          "print $env.PWD",
+          "tp -",
+          "print $env.PWD",
+        ]);
+    }
+  };
+
+  const freshShell = (shell: Shell): [string, string[]] => {
+    const wrapper = wrapperPath(shell);
+    switch (shell) {
+      case "bash":
+      case "zsh":
+        return command(shell, ["unset OLDPWD", 'source "$1"', "tp -"], wrapper);
+      case "fish":
+        return command(shell, ["source $argv[1]", "tp -"], wrapper);
+      case "nu":
+        return command(shell, [
+          "hide-env --ignore-errors OLDPWD",
+          `source ${JSON.stringify(wrapper)}`,
+          "tp -",
+        ]);
+    }
+  };
+
+  // A tp-cli on PATH that always teleports to TP_TARGET and fails when asked for "-"
+  async function stubCli(target: string): Promise<NodeJS.ProcessEnv> {
+    const bin = await sandbox.mkdirs("bin");
+    const stub = join(bin, "tp-cli");
+    await writeFile(stub, '#!/bin/sh\n[ "$1" = "-" ] && exit 9\nprintf \'__TP_CD__:%s\\n\' "$TP_TARGET"\n');
+    await chmod(stub, 0o755);
+    return { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, TP_TARGET: target };
+  }
+
+  for (const shell of SUPPORTED_SHELLS) {
+    it(`${shell} returns to the previous directory and back again`, async (t) => {
+      if (!(await hasShell(shell))) return t.skip(`${shell} is not installed`);
+      const start = await sandbox.mkdirs("start");
+      const there = await sandbox.mkdirs("there");
+      const [file, args] = roundTrip(shell, start);
+      const { stdout } = await execa(file, args, { cwd: sandbox.dir, env: await stubCli(there) });
+      assert.equal(stdout, `${start}\n${there}`);
+    });
+
+    it(`${shell} fails without moving when there is no previous directory`, async (t) => {
+      if (!(await hasShell(shell))) return t.skip(`${shell} is not installed`);
+      const [file, args] = freshShell(shell);
+      const { exitCode, stdout, stderr } = await execa(file, args, {
+        cwd: sandbox.dir,
+        env: await stubCli(sandbox.dir),
+        reject: false,
+      });
+      assert.equal(exitCode, 1);
+      assert.equal(stdout, "");
+      assertIncludes(stderr, "tp: no previous directory");
+    });
+  }
 });

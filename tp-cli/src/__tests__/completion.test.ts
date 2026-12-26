@@ -27,6 +27,11 @@ describe("complete", () => {
     assert.deepEqual(await candidates("a"), ["add", "api", "app"]);
   });
 
+  it("offers '-' for the previous directory once a dash is typed", async () => {
+    assert.deepEqual(await candidates("-"), ["-"]);
+    assert.deepEqual(await candidates("--"), []);
+  });
+
   it("offers sub directories after '<alias>/'", async () => {
     assert.deepEqual(await candidates("app/s"), ["app/scripts/", "app/src/"]);
     assert.deepEqual(await candidates("app/src/m"), ["app/src/main/"]);

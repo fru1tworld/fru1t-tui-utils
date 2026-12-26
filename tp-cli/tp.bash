@@ -1,4 +1,13 @@
 tp() {
+    if [[ $# -eq 1 && "$1" == "-" ]]; then
+        if [[ -z "${OLDPWD-}" ]]; then
+            printf '%s\n' "tp: no previous directory" >&2
+            return 1
+        fi
+        builtin cd -- "$OLDPWD"
+        return
+    fi
+
     local output
     output=$(tp-cli "$@") || return
 

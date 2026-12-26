@@ -15,11 +15,17 @@ export function validateAlias(alias: string | undefined, usage: string): asserts
 export const normalizeAlias = (alias: string, { caseSensitive }: TpConfig): string =>
   caseSensitive ? alias : alias.toLowerCase();
 
-const aliasesEqual = (a: string, b: string, config: TpConfig): boolean =>
+export const aliasesEqual = (a: string, b: string, config: TpConfig): boolean =>
   normalizeAlias(a, config) === normalizeAlias(b, config);
 
 export const findAliasIndex = (bookmarks: readonly Bookmark[], alias: string, config: TpConfig): number =>
   bookmarks.findIndex((bookmark) => aliasesEqual(bookmark.alias, alias, config));
+
+export const findBookmark = (
+  bookmarks: readonly Bookmark[],
+  alias: string,
+  config: TpConfig,
+): Bookmark | undefined => bookmarks.find((bookmark) => aliasesEqual(bookmark.alias, alias, config));
 
 export function requireAlias(
   bookmarks: readonly Bookmark[],
@@ -34,7 +40,7 @@ export function requireAlias(
 
 // Falls back to a unique prefix match when no alias matches exactly
 export function resolveAlias(bookmarks: readonly Bookmark[], query: string, config: TpConfig): Bookmark {
-  const exact = bookmarks[findAliasIndex(bookmarks, query, config)];
+  const exact = findBookmark(bookmarks, query, config);
   if (exact) return exact;
 
   const prefix = normalizeAlias(query, config);

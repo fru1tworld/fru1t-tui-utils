@@ -4,7 +4,7 @@ import { add, type Context, ch, del, gc, go, list, path, set } from "./commands.
 import { complete } from "./completion.ts";
 import { CommandError, errorCode } from "./errors.ts";
 import { shellInit } from "./shell.ts";
-import { type CommandName, help, OPTIONS, USAGE } from "./usage.ts";
+import { type CommandName, help, OPTIONS, PREVIOUS_DIRECTORY, USAGE } from "./usage.ts";
 
 type Flags = { readonly [Name in keyof typeof OPTIONS]?: boolean };
 type Handler = (args: readonly string[], flags: Flags, context: Context) => string | Promise<string>;
@@ -31,13 +31,16 @@ export async function version(): Promise<string> {
   return manifest.version;
 }
 
+const isKeyOf = <T extends object>(object: T, key: string): key is keyof T & string =>
+  Object.hasOwn(object, key);
+
 function parse(argv: readonly string[]) {
   try {
     return parseArgs({ args: [...argv], options: OPTIONS, allowPositionals: true });
   } catch (error) {
     if (!(error instanceof Error && errorCode(error)?.startsWith("ERR_PARSE_ARGS"))) throw error;
     const command = argv[0] ?? "";
-    throw new CommandError(Object.hasOwn(USAGE, command) ? USAGE[command as CommandName] : error.message);
+    throw new CommandError(isKeyOf(USAGE, command) ? USAGE[command] : error.message);
   }
 }
 
@@ -50,7 +53,6 @@ export async function main(argv: readonly string[], context: Context): Promise<s
   if (values.version) return version();
 
   const [command = "list", ...args] = positionals;
-  return Object.hasOwn(HANDLERS, command)
-    ? HANDLERS[command as keyof typeof HANDLERS](args, values, context)
-    : go(command, context);
+  if (command === PREVIOUS_DIRECTORY) throw new CommandError(USAGE.previous);
+  return isKeyOf(HANDLERS, command) ? HANDLERS[command](args, values, context) : go(command, context);
 }

@@ -34,6 +34,7 @@ source ~/.tp/tp.nu           # ~/.config/nushell/config.nu
 ```bash
 tp <alias>          # 북마크한 디렉토리로 이동 — 유일한 접두사도 된다 (tp ph -> phs)
 tp <alias>/<sub>    # 북마크 아래 하위 디렉토리로 이동 (tp opi/services)
+tp -                # 직전 디렉토리로 복귀 (cd - 와 같다)
 tp add [alias]      # 현재 디렉토리 북마크 추가 또는 갱신(UPSERT) — 별칭 생략 시 폴더 이름
 tp set <alias> <path> [<alias> <path> ...]
                     # 하나 이상의 북마크 경로를 지정하거나 갱신(UPSERT)
@@ -51,12 +52,15 @@ tp-cli init <shell> # 쉘 함수 출력 (bash|zsh|fish|nu)
 
 별칭 대소문자는 기본적으로 구분하지 않는다. 구분하려면 `~/.tp/config.json`에 `{"caseSensitive": true}`.
 
+`tp -`는 쉘 함수가 직접 처리한다. `cd`로 옮겼든 `tp`로 옮겼든 바로 전 위치로 돌아가고, 한 번 더 치면 다시 원래 자리로 온다. 이동한 경로는 출력하지 않는다. 직전 디렉토리가 없으면 `tp: no previous directory`를 내고 실패한다. 쉘 함수 없이 `tp-cli -`를 부르면 이동할 수 없으므로 설정 방법을 안내한다. 예전에 `tp-cli init nu`로 저장해 둔 파일은 다시 만들어야 한다.
+
 `tp add`는 UPSERT로 동작한다. 별칭이 없으면 새로 추가하고, 이미 있으면 해당 별칭의 경로를 현재 디렉토리로 갱신한다.
 
 ## 탭 자동완성
 
 ```bash
 tp <TAB>        # 명령어 + 별칭
+tp -<TAB>       # 직전 디렉토리(-)
 tp opi/<TAB>    # 북마크 아래 하위 디렉토리
 tp add <TAB>    # 갱신할 기존 별칭
 tp del <TAB>    # 별칭
@@ -97,6 +101,6 @@ MIT
 
 ```bash
 pnpm dev list       # 빌드 없이 src/index.ts 실행 (Node 24 type stripping)
-pnpm check          # lint + typecheck + test
+pnpm check          # lint + typecheck + knip + test
 pnpm build          # dist/ 생성 (npm 배포용)
 ```

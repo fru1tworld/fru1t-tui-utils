@@ -1,8 +1,8 @@
-import { findAliasIndex } from "./alias.ts";
+import { findBookmark } from "./alias.ts";
 import type { Context } from "./commands.ts";
 import { completeDirectories } from "./directories.ts";
 import { type Bookmark, loadBookmarks, type TpConfig } from "./store.ts";
-import { COMMAND_NAMES, LIST_FLAGS } from "./usage.ts";
+import { COMMAND_NAMES, LIST_FLAGS, PREVIOUS_DIRECTORY } from "./usage.ts";
 
 async function completeTarget(
   bookmarks: readonly Bookmark[],
@@ -13,7 +13,7 @@ async function completeTarget(
   if (slash === -1) return bookmarks.map(({ alias }) => alias);
 
   const alias = word.slice(0, slash);
-  const bookmark = bookmarks[findAliasIndex(bookmarks, alias, config)];
+  const bookmark = findBookmark(bookmarks, alias, config);
   if (!bookmark) return [];
   const paths = await completeDirectories(bookmark.path, word.slice(slash + 1));
   return paths.map((path) => `${alias}/${path}`);
@@ -29,9 +29,8 @@ async function candidatesFor(
   const aliases = bookmarks.map(({ alias }) => alias);
 
   if (args.length === 0) {
-    return current.includes("/")
-      ? completeTarget(bookmarks, current, config)
-      : [...COMMAND_NAMES, ...aliases];
+    if (current.includes("/")) return completeTarget(bookmarks, current, config);
+    return current.startsWith("-") ? [PREVIOUS_DIRECTORY] : [...COMMAND_NAMES, ...aliases];
   }
 
   const position = args.length;

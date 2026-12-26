@@ -1,5 +1,13 @@
 import { basename, join, resolve } from "node:path";
-import { findAliasIndex, normalizeAlias, requireAlias, resolveAlias, validateAlias } from "./alias.ts";
+import {
+  aliasesEqual,
+  findAliasIndex,
+  findBookmark,
+  normalizeAlias,
+  requireAlias,
+  resolveAlias,
+  validateAlias,
+} from "./alias.ts";
 import { isDirectory } from "./directories.ts";
 import { CommandError } from "./errors.ts";
 import { displayPath, formatBookmarks, LIST_ORDER_HEADERS, type ListOrder, sortBookmarks } from "./format.ts";
@@ -98,7 +106,7 @@ export async function set(args: readonly string[], { cwd, dataFile, config }: Co
   return updateBookmarks(dataFile, (bookmarks) => {
     const updatedAt = Date.now();
     const setBookmarks = pairs.map(({ alias, path }) => ({
-      alias: bookmarks[findAliasIndex(bookmarks, alias, config)]?.alias ?? alias,
+      alias: findBookmark(bookmarks, alias, config)?.alias ?? alias,
       path,
       createdAt: updatedAt,
     }));
@@ -155,13 +163,13 @@ export async function ch(
 ): Promise<string> {
   if (!oldAlias) throw new CommandError(USAGE.ch);
   validateAlias(newAlias, USAGE.ch);
-  if (normalizeAlias(oldAlias, config) === normalizeAlias(newAlias, config)) {
+  if (aliasesEqual(oldAlias, newAlias, config)) {
     throw new CommandError("Old alias and new alias are the same.");
   }
 
   return updateBookmarks(dataFile, (bookmarks) => {
     const { index, bookmark: renamed } = requireAlias(bookmarks, oldAlias, config);
-    const collision = bookmarks[findAliasIndex(bookmarks, newAlias, config)];
+    const collision = findBookmark(bookmarks, newAlias, config);
     if (!collision) {
       return {
         nextBookmarks: bookmarks.with(index, { ...renamed, alias: newAlias }),

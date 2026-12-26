@@ -55,6 +55,13 @@ describe("main", () => {
     await assertRejects(run("nonexistent"), "Alias 'nonexistent' not found.");
   });
 
+  it("explains that tp - needs the shell wrapper", async () => {
+    await assertRejects(run("-"), "Usage: tp -");
+    await assertRejects(run("-"), "tp-cli init <bash|zsh|fish|nu>");
+    await assertRejects(run("-", "extra"), "Usage: tp -");
+    assertIncludes(await run("help"), "tp -");
+  });
+
   it("prints shell wrappers", async () => {
     assertIncludes(await run("init", "zsh"), "compdef _tp_completions_zsh tp");
     await assertRejects(run("init"), "Usage: tp-cli init");
@@ -88,6 +95,13 @@ describe("tp-cli process", () => {
       { exitCode, stdout, stderr },
       { exitCode: 1, stdout: "", stderr: "Alias 'nonexistent' not found." },
     );
+  });
+
+  it("answers tp - with guidance instead of a flag error", async () => {
+    const { exitCode, stdout, stderr } = await tpCli("-");
+    assert.equal(exitCode, 1);
+    assert.equal(stdout, "");
+    assertIncludes(stderr, "Going back to the previous directory needs the shell wrapper.");
   });
 
   it("does not create the bookmarks file when only listing", async () => {

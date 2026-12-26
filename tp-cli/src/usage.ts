@@ -42,6 +42,9 @@ export const LIST_FLAGS = Object.entries(LIST_OPTIONS).flatMap(([name, { short }
   `--${name}`,
 ]);
 
+// "tp -" is handled by the shell wrappers, which know the previous directory
+export const PREVIOUS_DIRECTORY = "-";
+
 // Commands only reachable through tp-cli are reserved as well
 export const RESERVED_NAMES: ReadonlySet<string> = new Set([...COMMAND_NAMES, "init"]);
 
@@ -51,6 +54,11 @@ export const USAGE = {
   ) as Record<CommandName, string>),
   go: "Usage: tp <alias>[/sub/dir]",
   init: `Usage: tp-cli init <${SUPPORTED_SHELLS.join("|")}>`,
+  previous: [
+    `Usage: tp ${PREVIOUS_DIRECTORY}`,
+    "Going back to the previous directory needs the shell wrapper.",
+    `Set it up or reload it with: tp-cli init <${SUPPORTED_SHELLS.join("|")}>`,
+  ].join("\n"),
 };
 
 const USAGE_COLUMN_WIDTH = 22;
@@ -67,6 +75,7 @@ export function help(): string {
     "",
     "Usage:",
     helpLine("tp <alias>[/sub/dir]", "Go to bookmarked directory (unique prefix works)"),
+    helpLine(`tp ${PREVIOUS_DIRECTORY}`, "Go back to the previous directory"),
     ...Object.values(COMMANDS).map(({ usage, summary }) => helpLine(usage, summary)),
     helpLine("tp -v, --version", "Show version"),
     "",
