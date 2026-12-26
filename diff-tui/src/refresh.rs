@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use crate::git::{Change, DiffLine, Mode, Repository, Snapshot, Sources, Whitespace};
+use crate::git::{Change, ContextLines, DiffLine, Mode, Repository, Snapshot, Sources, Whitespace};
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Preview {
@@ -21,8 +21,9 @@ impl Preview {
         snapshot: &Snapshot,
         change: &Change,
         whitespace: Whitespace,
+        context: ContextLines,
     ) -> Result<Self> {
-        let patch = repo.patch(snapshot, change, whitespace)?;
+        let patch = repo.patch(snapshot, change, whitespace, context)?;
         let has_code = patch.iter().any(|line| line.kind.is_code());
         let (sources, warning) = if has_code {
             match repo.sources(snapshot, change) {
@@ -48,6 +49,7 @@ pub struct Request {
     pub mode: Mode,
     pub selected: Option<Change>,
     pub whitespace: Whitespace,
+    pub context: ContextLines,
 }
 
 pub struct Update {
@@ -68,7 +70,7 @@ impl Request {
                     .find(|change| change.path == selected.path)
             })
             .map(|change| {
-                Preview::read(repo, &snapshot, change, self.whitespace)
+                Preview::read(repo, &snapshot, change, self.whitespace, self.context)
                     .map(|preview| (change.clone(), preview))
             })
             .transpose()?;

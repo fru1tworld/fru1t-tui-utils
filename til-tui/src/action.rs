@@ -28,10 +28,21 @@ pub(crate) enum Action {
     OpenEdit,
     Delete,
     Undo,
+    Redo,
     Yank,
+    YankWeek,
     EditDialogInput(InputRequest),
     CommitEditDialog,
     CancelEditDialog,
+    OpenDateJump,
+    DateJumpInput(InputRequest),
+    CommitDateJump,
+    CancelDateJump,
+    OpenSearch,
+    SearchKey(KeyEvent),
+    SearchSelect(isize),
+    CommitSearch,
+    CancelSearch,
 }
 
 pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
@@ -39,6 +50,7 @@ pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
     use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
 
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if app.edit_dialog.is_some() {
         return match key.code {
             Esc => Some(CancelEditDialog),
@@ -46,6 +58,23 @@ pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
             Enter => Some(CommitEditDialog),
             _ => text_edit_request(key).map(EditDialogInput),
         };
+    }
+
+    if app.date_jump.is_some() {
+        return match key.code {
+            Esc => Some(CancelDateJump),
+            Enter => Some(CommitDateJump),
+            _ => text_edit_request(key).map(DateJumpInput),
+        };
+    }
+    if app.search.is_some() {
+        return Some(match key.code {
+            Esc => CancelSearch,
+            Enter => CommitSearch,
+            Up => SearchSelect(-1),
+            Down => SearchSelect(1),
+            _ => SearchKey(key),
+        });
     }
 
     let has_draft = !app.input.value().is_empty();
@@ -67,7 +96,11 @@ pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
             Char('e') => OpenEdit,
             Char('d') => Delete,
             Char('u') => Undo,
+            Char('r') if ctrl => Redo,
             Char('y') => Yank,
+            Char('Y') => YankWeek,
+            Char('g') => OpenDateJump,
+            Char('/') => OpenSearch,
             Char('t') => BrowseToday,
             Char('T') => ToggleAppearance,
             Enter | Char(' ') => ToggleCollapse,
@@ -128,6 +161,92 @@ mod tests {
         assert_eq!(
             map_key(&app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
             Some(Action::BrowseWeek(1))
+        );
+    }
+
+    #[test]
+    fn normal_mode_keys_open_redo_week_copy_date_jump_and_search() {
+        let mut app = app();
+        app.mode = Mode::Normal;
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert_eq!(
+            map_key(
+                &app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)
+            ),
+            Some(Action::Redo)
+        );
+        assert_eq!(map_key(&app, plain(KeyCode::Char('r'))), None);
+        assert_eq!(map_key(&app, plain(KeyCode::Char('y'))), Some(Action::Yank));
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            Some(Action::YankWeek)
+        );
+        assert_eq!(
+            map_key(&app, plain(KeyCode::Char('g'))),
+            Some(Action::OpenDateJump)
+        );
+        assert_eq!(
+            map_key(&app, plain(KeyCode::Char('/'))),
+            Some(Action::OpenSearch)
+        );
+    }
+
+    #[test]
+    fn insert_mode_types_the_new_shortcut_characters() {
+        let app = app();
+
+        for character in ['/', 'g', 'Y'] {
+            assert_eq!(
+                map_key(
+                    &app,
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)
+                ),
+                Some(Action::Input(InputRequest::InsertChar(character)))
+            );
+        }
+    }
+
+    #[test]
+    fn search_input_takes_keys_before_app_shortcuts() {
+        let mut app = app();
+        app.mode = Mode::Normal;
+        app.apply(Action::OpenSearch).unwrap();
+        let quit_key = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+
+        assert_eq!(map_key(&app, quit_key), Some(Action::SearchKey(quit_key)));
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Some(Action::SearchSelect(1))
+        );
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::CommitSearch)
+        );
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(Action::CancelSearch)
+        );
+    }
+
+    #[test]
+    fn date_jump_input_takes_keys_before_app_shortcuts() {
+        let mut app = app();
+        app.mode = Mode::Normal;
+        app.apply(Action::OpenDateJump).unwrap();
+
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            Some(Action::DateJumpInput(InputRequest::InsertChar('2')))
+        );
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::CommitDateJump)
+        );
+        assert_eq!(
+            map_key(&app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(Action::CancelDateJump)
         );
     }
 }

@@ -43,11 +43,14 @@ fn write_to(program: &str, args: &[&str], text: &str) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    Err(String::from_utf8_lossy(&output.stderr)
+    Err(first_stderr_line(&output.stderr).unwrap_or_else(|| format!("종료 코드 {}", output.status)))
+}
+
+fn first_stderr_line(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
         .lines()
         .next()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("종료 코드 {}", output.status)))
 }

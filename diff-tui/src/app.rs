@@ -1,18 +1,26 @@
+mod branch_picker;
+mod keys;
+mod review;
+
 use anyhow::Result;
-use ratatui::{
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    widgets::ListState,
+use tui_kit::clipboard;
+
+use self::review::Reviews;
+pub use self::{
+    branch_picker::BranchPicker,
+    review::{ReviewChange, ReviewScope},
 };
 
 use crate::{
     appearance::Appearance,
     diff_view::DiffDisplay,
     file_tree::{Entry, EntryKind, FileTree, FolderState, TreeCursor},
-    git::{Change, ChangeIndex, DiffLine, Mode, Repository, Snapshot, Whitespace, escape_controls},
+    git::{
+        BranchBase, Change, ChangeIndex, ContextLines, DiffLine, Mode, Repository, Snapshot,
+        Whitespace, escape_controls,
+    },
     refresh::{Preview, Request, Update},
 };
-
-const HORIZONTAL_SCROLL_STEP: u16 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -63,51 +71,11 @@ enum HunkDirection {
     Previous,
 }
 
-pub struct BranchPicker {
-    pub branches: Vec<String>,
-    pub from: Option<String>,
-    pub query: String,
-    pub state: ListState,
-}
-
-impl BranchPicker {
-    fn new(branches: Vec<String>) -> Self {
-        Self {
-            branches,
-            from: None,
-            query: String::new(),
-            state: ListState::default().with_selected(Some(0)),
-        }
-    }
-
-    pub fn matching(&self) -> impl Iterator<Item = &str> {
-        let query = self.query.to_lowercase();
-        self.branches
-            .iter()
-            .filter(move |name| name.to_lowercase().contains(&query))
-            .map(String::as_str)
-    }
-
-    fn selected_branch(&self) -> Option<String> {
-        self.matching()
-            .nth(self.state.selected().unwrap_or(0))
-            .map(str::to_owned)
-    }
-
-    fn move_selection(&mut self, delta: isize) {
-        let last = self.matching().count().saturating_sub(1);
-        self.state.select(Some(
-            self.state
-                .selected()
-                .unwrap_or(0)
-                .saturating_add_signed(delta)
-                .min(last),
-        ));
-    }
-
-    fn reset_selection(&mut self) {
-        self.state.select(Some(0));
-    }
+/// 화면 맨 위 행이 속한 diff 줄과, 그 줄이 줄바꿈된 행 가운데 몇 번째인지.
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    line: usize,
+    rows_into_line: usize,
 }
 
 pub enum Dialog {
@@ -124,6 +92,9 @@ pub struct App {
     pub tree: FileTree,
     pub test_files: TestFiles,
     pub whitespace: Whitespace,
+    pub context: ContextLines,
+    /// 다음 브랜치 선택에 쓸 기준. 브랜치 비교 중에는 `mode`의 기준과 같다.
+    pub branch_base: BranchBase,
     pub query: String,
     pub searching: bool,
     pub focus: Focus,
@@ -135,6 +106,9 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub error: Option<String>,
     pub refresh_error: Option<String>,
+    /// 방금 누른 키의 결과를 알리는 한 줄. 다음 키 입력에서 지운다.
+    pub notice: Option<String>,
+    reviews: Reviews,
     generation: u64,
     diff_width: u16,
 }
@@ -153,10 +127,12 @@ impl App {
     ) -> Result<Self> {
         let mut app = Self {
             repo,
+            branch_base: branch_base_of(&mode).unwrap_or_default(),
             mode,
             snapshot,
             test_files,
             whitespace: Whitespace::default(),
+            context: ContextLines::default(),
             visible: Vec::new(),
             selected_file: None,
             tree: FileTree::default(),
@@ -171,6 +147,8 @@ impl App {
             dialog: None,
             error: None,
             refresh_error: None,
+            notice: None,
+            reviews: Reviews::default(),
             generation: 0,
             diff_width: 80,
         };
@@ -256,7 +234,13 @@ impl App {
         self.invalidate_pending_refresh();
         let change = self.selected().cloned();
         self.preview = match &change {
-            Some(change) => Preview::read(&self.repo, &self.snapshot, change, self.whitespace)?,
+            Some(change) => Preview::read(
+                &self.repo,
+                &self.snapshot,
+                change,
+                self.whitespace,
+                self.context,
+            )?,
             None => Preview::default(),
         };
         self.scroll = 0;
@@ -282,6 +266,7 @@ impl App {
             mode: self.mode.clone(),
             selected: self.selected().cloned(),
             whitespace: self.whitespace,
+            context: self.context,
         }
     }
 
@@ -322,32 +307,42 @@ impl App {
     }
 
     fn replace_preview_keeping_position(&mut self, change: &Change, preview: Preview) {
-        let line = self.display.line_at_row(self.scroll);
-        let rows_into_line = self.scroll.saturating_sub(self.display.row_of_line(line));
-        let next_line = self
+        let anchor = self.scroll_anchor();
+        let line = self
             .preview
             .patch
-            .get(line)
+            .get(anchor.line)
             .and_then(|previous| find_same_line(&preview.patch, previous))
-            .unwrap_or(line.min(preview.patch.len().saturating_sub(1)));
+            .unwrap_or(anchor.line.min(preview.patch.len().saturating_sub(1)));
         self.preview = preview;
         self.rebuild_display(Some(change));
-        self.display.layout(self.diff_width);
-        self.scroll = (self.display.row_of_line(next_line) + rows_into_line).min(self.max_scroll());
+        self.restore_scroll(ScrollAnchor { line, ..anchor });
         self.invalidate_pending_refresh();
+    }
+
+    fn scroll_anchor(&self) -> ScrollAnchor {
+        let line = self.display.line_at_row(self.scroll);
+        ScrollAnchor {
+            line,
+            rows_into_line: self.scroll.saturating_sub(self.display.row_of_line(line)),
+        }
+    }
+
+    fn restore_scroll(&mut self, anchor: ScrollAnchor) {
+        self.display.layout(self.diff_width);
+        self.scroll =
+            (self.display.row_of_line(anchor.line) + anchor.rows_into_line).min(self.max_scroll());
     }
 
     pub fn set_appearance(&mut self, appearance: Appearance) {
         if self.display.appearance == appearance {
             return;
         }
-        let line = self.display.line_at_row(self.scroll);
-        let rows_into_line = self.scroll.saturating_sub(self.display.row_of_line(line));
+        let anchor = self.scroll_anchor();
         self.display.appearance = appearance;
         let change = self.selected().cloned();
         self.rebuild_display(change.as_ref());
-        self.display.layout(self.diff_width);
-        self.scroll = (self.display.row_of_line(line) + rows_into_line).min(self.max_scroll());
+        self.restore_scroll(anchor);
     }
 
     fn move_file(&mut self, delta: isize) -> Result<()> {
@@ -359,6 +354,10 @@ impl App {
             .unwrap_or(0)
             .saturating_add_signed(delta)
             .min(last);
+        self.select_file(position)
+    }
+
+    fn select_file(&mut self, position: usize) -> Result<()> {
         if Some(position) != self.selected_file {
             self.selected_file = Some(position);
             self.load_preview()?;
@@ -460,10 +459,62 @@ impl App {
     fn switch_mode(&mut self, mode: Mode) -> Result<()> {
         let snapshot = self.repo.snapshot(&mode)?;
         let keep = self.selected().cloned();
+        if mode.review_key() != self.mode.review_key() {
+            self.reviews.clear();
+        }
         self.snapshot = snapshot;
+        self.branch_base = branch_base_of(&mode).unwrap_or(self.branch_base);
         self.mode = mode;
         self.refresh_error = None;
         self.refilter_keeping(keep.as_ref())
+    }
+
+    /// 브랜치 비교 중이면 같은 두 브랜치를 다른 기준으로 다시 읽고, 아니면 다음 선택에 쓸 기준만 바꾼다.
+    fn toggle_branch_base(&mut self) -> Result<()> {
+        let base = self.branch_base.toggled();
+        if let Mode::Branches { from, to, .. } = &self.mode {
+            self.switch_mode(Mode::Branches {
+                from: from.clone(),
+                to: to.clone(),
+                base,
+            })?;
+        }
+        self.branch_base = base;
+        self.notice = Some(format!("브랜치 비교: {}", base.label()));
+        Ok(())
+    }
+
+    pub fn set_context(&mut self, context: ContextLines) {
+        if self.context == context {
+            return;
+        }
+        self.context = context;
+        self.reload();
+    }
+
+    /// 파일 목록에서는 커서가 놓인 항목, 코드 화면에서는 보고 있는 파일의 저장소 기준 경로.
+    fn focused_path(&self) -> Option<String> {
+        let path = match self.focus {
+            Focus::Files => &self.tree.current()?.path,
+            Focus::Diff => &self.selected()?.path,
+        };
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    fn copy_path(&mut self) {
+        let Some(path) = self.focused_path() else {
+            self.notice = Some("복사할 경로가 없습니다".into());
+            return;
+        };
+        match clipboard::copy(&path) {
+            Ok(()) => self.notice = Some(format!("경로 복사됨: {}", escape_controls(&path))),
+            Err(reason) => {
+                self.error = Some(format!(
+                    "경로를 복사할 수 없습니다: {}",
+                    escape_controls(&reason)
+                ));
+            }
+        }
     }
 
     fn reload(&mut self) {
@@ -472,176 +523,12 @@ impl App {
         let update = request.read(&self.repo);
         self.apply_refresh(request, update);
     }
+}
 
-    fn half_page(&self) -> isize {
-        (self.page_height / 2).max(1) as isize
-    }
-
-    pub fn handle(&mut self, key: KeyEvent) -> Result<KeyOutcome> {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if control && key.code == KeyCode::Char('c') {
-            return Ok(KeyOutcome::Quit);
-        }
-        self.error = None;
-        if let Some(dialog) = self.dialog.take() {
-            self.handle_dialog(dialog, key)?;
-        } else if self.searching {
-            self.handle_search_key(key)?;
-        } else if control {
-            self.handle_control_key(key.code)?;
-        } else {
-            return self.handle_key(key.code);
-        }
-        Ok(KeyOutcome::Continue)
-    }
-
-    fn handle_search_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.searching = false;
-                self.query.clear();
-            }
-            KeyCode::Enter => {
-                self.searching = false;
-                return Ok(());
-            }
-            KeyCode::Backspace => {
-                self.query.pop();
-            }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.query.push(ch);
-            }
-            _ => return Ok(()),
-        }
-        self.refilter()
-    }
-
-    fn handle_control_key(&mut self, code: KeyCode) -> Result<()> {
-        match code {
-            KeyCode::Char('d') => self.move_vertical(self.half_page()),
-            KeyCode::Char('u') => self.move_vertical(-self.half_page()),
-            _ => Ok(()),
-        }
-    }
-
-    fn handle_key(&mut self, code: KeyCode) -> Result<KeyOutcome> {
-        let files_focused = self.focus == Focus::Files;
-        match code {
-            KeyCode::Char('q') => return Ok(KeyOutcome::Quit),
-            KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.toggled(),
-            KeyCode::Enter if files_focused => {
-                self.open_tree_entry(ExpandedDirectory::Collapse)?;
-            }
-            KeyCode::Right | KeyCode::Char('l') if files_focused => {
-                self.open_tree_entry(ExpandedDirectory::Descend)?;
-            }
-            KeyCode::Left | KeyCode::Char('h') if files_focused => self.collapse_tree_entry(),
-            KeyCode::Char('h') => self.focus = Focus::Files,
-            KeyCode::Down | KeyCode::Char('j') => self.move_vertical(1)?,
-            KeyCode::Up | KeyCode::Char('k') => self.move_vertical(-1)?,
-            KeyCode::PageDown | KeyCode::Char(' ') => {
-                self.move_vertical(self.page_height as isize)?;
-            }
-            KeyCode::PageUp => self.move_vertical(-(self.page_height as isize))?,
-            KeyCode::Char('n') => self.move_file(1)?,
-            KeyCode::Char('p') => self.move_file(-1)?,
-            KeyCode::Home | KeyCode::Char('g') => self.move_vertical(isize::MIN)?,
-            KeyCode::End | KeyCode::Char('G') => self.move_vertical(isize::MAX)?,
-            KeyCode::Left => {
-                self.horizontal_scroll = self
-                    .horizontal_scroll
-                    .saturating_sub(HORIZONTAL_SCROLL_STEP);
-            }
-            KeyCode::Right => {
-                self.horizontal_scroll = self
-                    .horizontal_scroll
-                    .saturating_add(HORIZONTAL_SCROLL_STEP);
-            }
-            KeyCode::Char(']') => self.jump_hunk(HunkDirection::Next),
-            KeyCode::Char('[') => self.jump_hunk(HunkDirection::Previous),
-            KeyCode::Char('v') => self.display.mode = self.display.mode.toggled(),
-            KeyCode::Char('i') => {
-                self.display.indentation = self.display.indentation.toggled();
-                self.horizontal_scroll = 0;
-            }
-            KeyCode::Char('I') => self.display.guides = self.display.guides.toggled(),
-            KeyCode::Char('t') => {
-                self.test_files = self.test_files.toggled();
-                self.refilter()?;
-            }
-            KeyCode::Char('T') => self.set_appearance(self.display.appearance.toggled()),
-            KeyCode::Char('/') => {
-                self.focus = Focus::Files;
-                self.searching = true;
-                self.query.clear();
-                self.refilter()?;
-            }
-            KeyCode::Esc => {
-                self.query.clear();
-                self.refilter()?;
-            }
-            KeyCode::Char('r') => self.reload(),
-            KeyCode::Char('W') => {
-                self.whitespace = self.whitespace.toggled();
-                self.reload();
-            }
-            KeyCode::Char('w') => self.switch_mode(Mode::Working)?,
-            KeyCode::Char('s') => self.switch_mode(Mode::Staged)?,
-            KeyCode::Char('u') => self.switch_mode(Mode::Unstaged)?,
-            KeyCode::Char('b') => {
-                self.dialog = Some(Dialog::Branches(BranchPicker::new(self.repo.branches()?)));
-            }
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
-            _ => {}
-        }
-        Ok(KeyOutcome::Continue)
-    }
-
-    fn handle_dialog(&mut self, dialog: Dialog, key: KeyEvent) -> Result<()> {
-        match dialog {
-            Dialog::Help => {
-                let closes_help = matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-                );
-                if !closes_help {
-                    self.dialog = Some(Dialog::Help);
-                }
-                Ok(())
-            }
-            Dialog::Branches(picker) => self.handle_branch_picker(picker, key),
-        }
-    }
-
-    fn handle_branch_picker(&mut self, mut picker: BranchPicker, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Esc => return Ok(()),
-            KeyCode::Down => picker.move_selection(1),
-            KeyCode::Up => picker.move_selection(-1),
-            KeyCode::Enter => {
-                if let Some(chosen) = picker.selected_branch() {
-                    match picker.from.take() {
-                        Some(from) => return self.switch_mode(Mode::Branches { from, to: chosen }),
-                        None => {
-                            picker.from = Some(chosen);
-                            picker.query.clear();
-                            picker.reset_selection();
-                        }
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.reset_selection();
-            }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                picker.query.push(ch);
-                picker.reset_selection();
-            }
-            _ => {}
-        }
-        self.dialog = Some(Dialog::Branches(picker));
-        Ok(())
+fn branch_base_of(mode: &Mode) -> Option<BranchBase> {
+    match mode {
+        Mode::Branches { base, .. } => Some(*base),
+        _ => None,
     }
 }
 

@@ -29,6 +29,15 @@ impl Entry {
         }
     }
 
+    fn file(path: PathBuf, label: &Path, depth: usize, change: ChangeIndex) -> Self {
+        Self {
+            path,
+            label: escape_controls(&label.to_string_lossy()),
+            depth,
+            kind: EntryKind::File(change),
+        }
+    }
+
     fn is_directory(&self) -> bool {
         matches!(self.kind, EntryKind::Directory { .. })
     }
@@ -50,6 +59,26 @@ pub enum TreeCursor {
 struct Directory {
     directories: BTreeMap<OsString, Directory>,
     files: BTreeMap<OsString, ChangeIndex>,
+}
+
+impl Directory {
+    fn only_directory(&self) -> Option<(&OsString, &Directory)> {
+        if self.files.is_empty() && self.directories.len() == 1 {
+            self.directories.first_key_value()
+        } else {
+            None
+        }
+    }
+
+    fn only_file(&self) -> Option<(&OsString, ChangeIndex)> {
+        if self.directories.is_empty() && self.files.len() == 1 {
+            self.files
+                .first_key_value()
+                .map(|(name, &change)| (name, change))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,24 +149,14 @@ impl FileTree {
         for (name, child) in &directory.directories {
             let mut label = PathBuf::from(name);
             let mut child = child;
-            while child.files.is_empty()
-                && child.directories.len() == 1
-                && let Some((name, only_directory)) = child.directories.first_key_value()
-            {
+            while let Some((name, only_directory)) = child.only_directory() {
                 label.push(name);
                 child = only_directory;
             }
-            if child.directories.is_empty()
-                && child.files.len() == 1
-                && let Some((name, &change)) = child.files.first_key_value()
-            {
+            if let Some((name, change)) = child.only_file() {
                 label.push(name);
-                self.entries.push(Entry {
-                    path: parent.join(&label),
-                    label: escape_controls(&label.to_string_lossy()),
-                    depth,
-                    kind: EntryKind::File(change),
-                });
+                self.entries
+                    .push(Entry::file(parent.join(&label), &label, depth, change));
                 continue;
             }
             let path = parent.join(&label);
@@ -154,12 +173,12 @@ impl FileTree {
             }
         }
         for (name, &change) in &directory.files {
-            self.entries.push(Entry {
-                path: parent.join(name),
-                label: escape_controls(&name.to_string_lossy()),
+            self.entries.push(Entry::file(
+                parent.join(name),
+                Path::new(name),
                 depth,
-                kind: EntryKind::File(change),
-            });
+                change,
+            ));
         }
     }
 
@@ -186,22 +205,22 @@ impl FileTree {
     }
 
     pub fn collapse_or_parent(&mut self) {
-        let Some(entry) = self
-            .state
-            .selected()
-            .and_then(|index| self.entries.get(index))
-        else {
+        let Some(entry) = self.current() else {
             return;
         };
         if entry.kind == (EntryKind::Directory { collapsed: false }) {
             self.collapsed_directories.insert(entry.path.clone());
-        } else if let Some(parent) = self.entries.iter().rposition(|candidate| {
+        } else if let Some(parent) = self.parent_directory_of(entry) {
+            self.state.select(Some(parent));
+        }
+    }
+
+    fn parent_directory_of(&self, entry: &Entry) -> Option<usize> {
+        self.entries.iter().rposition(|candidate| {
             candidate.is_directory()
                 && candidate.path != entry.path
                 && entry.path.starts_with(&candidate.path)
-        }) {
-            self.state.select(Some(parent));
-        }
+        })
     }
 }
 

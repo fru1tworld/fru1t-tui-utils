@@ -1,3 +1,5 @@
+mod lexer;
+
 use std::ops::Range;
 
 use ratatui::{
@@ -6,6 +8,8 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+pub(crate) use self::lexer::lexeme_ranges;
 
 const INDENT_GUIDE_STEP: usize = 4;
 
@@ -40,75 +44,6 @@ struct Token {
 }
 
 impl Code {
-    pub fn indent(&self) -> usize {
-        leading_spaces(&self.text)
-    }
-
-    pub fn emphasize(&mut self, ranges: &[Range<usize>], style: Style) {
-        let mut offset = 0;
-        for token in &mut self.tokens {
-            let mut spans = Vec::new();
-            for span in &token.spans {
-                let end = offset + span.content.len();
-                let mut start = offset;
-                for range in ranges
-                    .iter()
-                    .filter(|range| range.start < end && range.end > offset)
-                {
-                    let from = range.start.max(start);
-                    let to = range.end.min(end);
-                    if start < from {
-                        spans.push(Span::styled(
-                            span.content[start - offset..from - offset].to_owned(),
-                            span.style,
-                        ));
-                    }
-                    spans.push(Span::styled(
-                        span.content[from - offset..to - offset].to_owned(),
-                        span.style.patch(style),
-                    ));
-                    start = to;
-                }
-                if start < end {
-                    spans.push(Span::styled(
-                        span.content[start - offset..].to_owned(),
-                        span.style,
-                    ));
-                }
-                offset = end;
-            }
-            token.spans = spans;
-        }
-    }
-
-    pub fn wrap_indented(
-        &self,
-        width: usize,
-        trim: usize,
-        guides: IndentGuides,
-    ) -> Vec<Line<'static>> {
-        let trim = trim.min(self.indent());
-        let mut remaining_trim = trim;
-        let spans = self
-            .tokens
-            .iter()
-            .flat_map(|token| &token.spans)
-            .filter_map(|span| {
-                let cut = remaining_trim.min(span.content.len());
-                remaining_trim -= cut;
-                (cut < span.content.len())
-                    .then(|| Span::styled(span.content[cut..].to_owned(), span.style))
-            })
-            .collect();
-        let mut rows = Self::styled(spans).wrap(width);
-        if guides == IndentGuides::Shown
-            && let Some(first) = rows.first_mut()
-        {
-            draw_indent_guides(first, trim);
-        }
-        rows
-    }
-
     pub fn plain(text: impl Into<String>) -> Self {
         Self::styled(vec![Span::raw(text.into())])
     }
@@ -148,47 +83,125 @@ impl Code {
         Self { text, tokens }
     }
 
+    pub fn indent(&self) -> usize {
+        leading_spaces(&self.text)
+    }
+
+    pub fn emphasize(&mut self, ranges: &[Range<usize>], style: Style) {
+        let mut offset = 0;
+        for token in &mut self.tokens {
+            let mut spans = Vec::new();
+            for span in &token.spans {
+                let end = offset + span.content.len();
+                let ranges_within_span = ranges
+                    .iter()
+                    .filter(|range| range.start < end && range.end > offset)
+                    .map(|range| range.start.max(offset) - offset..range.end.min(end) - offset);
+                push_emphasized(&mut spans, span, ranges_within_span, style);
+                offset = end;
+            }
+            token.spans = spans;
+        }
+    }
+
+    pub fn wrap_indented(
+        &self,
+        width: usize,
+        trim: usize,
+        guides: IndentGuides,
+    ) -> Vec<Line<'static>> {
+        let trim = trim.min(self.indent());
+        let mut remaining_trim = trim;
+        let spans = self
+            .tokens
+            .iter()
+            .flat_map(|token| &token.spans)
+            .filter_map(|span| {
+                let cut = remaining_trim.min(span.content.len());
+                remaining_trim -= cut;
+                (cut < span.content.len())
+                    .then(|| Span::styled(span.content[cut..].to_owned(), span.style))
+            })
+            .collect();
+        let mut rows = Self::styled(spans).wrap(width);
+        if guides == IndentGuides::Shown
+            && let Some(first) = rows.first_mut()
+        {
+            draw_indent_guides(first, trim);
+        }
+        rows
+    }
+
     pub fn wrap(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(1);
         let mut lines = Vec::new();
         let mut spans = Vec::new();
         let mut used = 0;
         for token in &self.tokens {
-            if used + token.width <= width {
+            let fits_on_current_line = used + token.width <= width;
+            let fits_on_empty_line = !token.whitespace && token.width <= width;
+            if fits_on_current_line {
                 spans.extend(token.spans.iter().cloned());
                 used += token.width;
-                continue;
-            }
-            if !token.whitespace && token.width <= width {
+            } else if fits_on_empty_line {
                 lines.push(Line::from(std::mem::take(&mut spans)));
                 spans.extend(token.spans.iter().cloned());
                 used = token.width;
-                continue;
-            }
-
-            let mut style_index = 0;
-            let mut style_end = token.spans[0].content.len();
-            for (offset, grapheme) in self.text[token.range.clone()].grapheme_indices(true) {
-                while offset >= style_end {
-                    style_index += 1;
-                    style_end += token.spans[style_index].content.len();
+            } else {
+                for (grapheme, style) in self.styled_graphemes(token) {
+                    let cells = grapheme.width();
+                    if used > 0 && used + cells > width {
+                        lines.push(Line::from(std::mem::take(&mut spans)));
+                        used = 0;
+                    }
+                    spans.push(Span::styled(grapheme.to_owned(), style));
+                    used += cells;
                 }
-                let cells = grapheme.width();
-                if used > 0 && used + cells > width {
-                    lines.push(Line::from(std::mem::take(&mut spans)));
-                    used = 0;
-                }
-                spans.push(Span::styled(
-                    grapheme.to_owned(),
-                    token.spans[style_index].style,
-                ));
-                used += cells;
             }
         }
         if !spans.is_empty() || lines.is_empty() {
             lines.push(Line::from(spans));
         }
         lines
+    }
+
+    fn styled_graphemes<'a>(&'a self, token: &'a Token) -> impl Iterator<Item = (&'a str, Style)> {
+        let mut style_index = 0;
+        let mut style_end = token.spans[0].content.len();
+        self.text[token.range.clone()]
+            .grapheme_indices(true)
+            .map(move |(offset, grapheme)| {
+                while offset >= style_end {
+                    style_index += 1;
+                    style_end += token.spans[style_index].content.len();
+                }
+                (grapheme, token.spans[style_index].style)
+            })
+    }
+}
+
+/// `span`을 나눠 `ranges`(span 안의 바이트 범위)에만 `emphasis`를 덧입힌다.
+fn push_emphasized(
+    spans: &mut Vec<Span<'static>>,
+    span: &Span<'static>,
+    ranges: impl Iterator<Item = Range<usize>>,
+    emphasis: Style,
+) {
+    let piece = |range: Range<usize>, style| Span::styled(span.content[range].to_owned(), style);
+    let mut plain_start = 0;
+    for range in ranges {
+        let emphasized_start = range.start.max(plain_start);
+        if plain_start < emphasized_start {
+            spans.push(piece(plain_start..emphasized_start, span.style));
+        }
+        spans.push(piece(
+            emphasized_start..range.end,
+            span.style.patch(emphasis),
+        ));
+        plain_start = range.end;
+    }
+    if plain_start < span.content.len() {
+        spans.push(piece(plain_start..span.content.len(), span.style));
     }
 }
 
@@ -221,114 +234,6 @@ fn draw_indent_guides(line: &mut Line<'static>, first_column: usize) {
         }
     }
     line.spans = spans;
-}
-
-pub(crate) fn lexeme_ranges(text: &str) -> Vec<Range<usize>> {
-    let graphemes: Vec<_> = text.grapheme_indices(true).collect();
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    while cursor < graphemes.len() {
-        let start = cursor;
-        let current = graphemes[start].1;
-        cursor = if matches!(current, "\"" | "'" | "`") {
-            match quoted_literal_end(&graphemes, start) {
-                Some(end) => end,
-                None if current == "'" => start + 1,
-                None => graphemes.len(),
-            }
-        } else if is_whitespace(current) {
-            advance_while(&graphemes, start + 1, is_whitespace)
-        } else if is_digit(current) {
-            number_end(&graphemes, start)
-        } else if is_identifier(current) {
-            advance_while(&graphemes, start + 1, is_identifier)
-        } else if is_operator(current) {
-            advance_while(&graphemes, start + 1, is_operator)
-        } else {
-            start + 1
-        };
-        let end = graphemes
-            .get(cursor)
-            .map_or(text.len(), |(offset, _)| *offset);
-        ranges.push(graphemes[start].0..end);
-    }
-    ranges
-}
-
-fn quoted_literal_end(graphemes: &[(usize, &str)], start: usize) -> Option<usize> {
-    let quote = graphemes[start].1;
-    let is_quote_at = |index: usize| {
-        graphemes
-            .get(index)
-            .is_some_and(|(_, value)| *value == quote)
-    };
-    let delimiter = if is_quote_at(start + 1) && is_quote_at(start + 2) {
-        3
-    } else {
-        1
-    };
-    let mut cursor = start + delimiter;
-    while cursor < graphemes.len() {
-        if graphemes[cursor].1 == "\\" {
-            cursor += 2;
-        } else if (0..delimiter).all(|offset| is_quote_at(cursor + offset)) {
-            return Some(cursor + delimiter);
-        } else {
-            cursor += 1;
-        }
-    }
-    None
-}
-
-fn number_end(graphemes: &[(usize, &str)], start: usize) -> usize {
-    let mut cursor = start + 1;
-    while let Some(&(_, next)) = graphemes.get(cursor) {
-        let exponent_sign =
-            matches!(next, "+" | "-") && matches!(graphemes[cursor - 1].1, "e" | "E" | "p" | "P");
-        let decimal_point = next == "."
-            && graphemes
-                .get(cursor + 1)
-                .is_some_and(|(_, after)| is_digit(after));
-        if is_identifier(next) || exponent_sign || decimal_point {
-            cursor += 1;
-        } else {
-            break;
-        }
-    }
-    cursor
-}
-
-fn advance_while(
-    graphemes: &[(usize, &str)],
-    mut cursor: usize,
-    accepts: fn(&str) -> bool,
-) -> usize {
-    while graphemes
-        .get(cursor)
-        .is_some_and(|(_, grapheme)| accepts(grapheme))
-    {
-        cursor += 1;
-    }
-    cursor
-}
-
-fn is_whitespace(grapheme: &str) -> bool {
-    grapheme.chars().all(char::is_whitespace)
-}
-
-fn is_digit(grapheme: &str) -> bool {
-    grapheme.chars().all(|ch| ch.is_ascii_digit())
-}
-
-fn is_identifier(grapheme: &str) -> bool {
-    grapheme
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
-}
-
-fn is_operator(grapheme: &str) -> bool {
-    grapheme.len() == 1 && "+-*/%=!<>:&|^?~.".contains(grapheme)
 }
 
 #[cfg(test)]

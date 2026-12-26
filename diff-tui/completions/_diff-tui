@@ -9,10 +9,13 @@ _arguments -C -s \
   '(-V --version)'{-V,--version}'[버전 표시]' \
   '(-C --repo)-C+[저장소 디렉터리]:directory:_directories' \
   '(-C --repo)--repo=[저장소 디렉터리]:directory:_directories' \
-  '(--unstaged 1 2)--staged[스테이징된 변경 표시]' \
-  '(--staged 1 2)--unstaged[스테이징 안 된 변경 표시]' \
+  '(--unstaged --tips 1 2)--staged[스테이징된 변경 표시]' \
+  '(--staged --tips 1 2)--unstaged[스테이징 안 된 변경 표시]' \
   '(-t --show-tests)'{-t,--show-tests}'[테스트 파일 표시]' \
   '--unified[통합 보기 사용]' \
+  '(--staged --unstaged)--tips[merge-base 대신 두 브랜치 끝을 직접 비교]' \
+  '(-U --context)-U+[변경 앞뒤 문맥 줄 수]:lines:(0 3 10 25 all)' \
+  '(-U --context)--context=[변경 앞뒤 문맥 줄 수]:lines:(0 3 10 25 all)' \
   '(--staged --unstaged)1:branch:->branches' \
   '(--staged --unstaged)2:branch:->branches' && return
 

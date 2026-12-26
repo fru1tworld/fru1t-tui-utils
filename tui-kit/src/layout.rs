@@ -37,35 +37,47 @@ pub fn render_if_too_small(
 }
 
 /// Lays out key hints so that every group starts on a new line and no hint is split.
-pub fn key_hint_lines(groups: &[&[KeyHint]], width: u16) -> Vec<Line<'static>> {
+/// Keys are drawn in `key_color`.
+pub fn key_hint_lines(groups: &[&[KeyHint]], width: u16, key_color: Color) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let mut lines = Vec::new();
     for group in groups {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut line_width = 0;
-        for &(key, description) in *group {
-            let hint_width = key.width() + 1 + description.width();
-            if !spans.is_empty() {
-                if line_width + HINT_SEPARATOR.width() + hint_width > width {
-                    lines.push(Line::from(std::mem::take(&mut spans)));
-                    line_width = 0;
-                } else {
-                    spans.push(Span::raw(HINT_SEPARATOR));
-                    line_width += HINT_SEPARATOR.width();
-                }
-            }
-            spans.push(key.cyan().bold());
-            spans.push(format!(" {description}").dim());
-            line_width += hint_width;
-        }
-        if !spans.is_empty() {
-            lines.push(Line::from(spans));
-        }
+        push_group_lines(&mut lines, group, width, key_color);
     }
     if lines.is_empty() {
         lines.push(Line::default());
     }
     lines
+}
+
+/// Appends one group's hints, starting a new line whenever the next hint would overflow `width`.
+fn push_group_lines(
+    lines: &mut Vec<Line<'static>>,
+    group: &[KeyHint],
+    width: usize,
+    key_color: Color,
+) {
+    let separator_width = HINT_SEPARATOR.width();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut line_width = 0;
+    for &(key, description) in group {
+        let hint_width = key.width() + 1 + description.width();
+        if !spans.is_empty() {
+            if line_width + separator_width + hint_width > width {
+                lines.push(Line::from(std::mem::take(&mut spans)));
+                line_width = 0;
+            } else {
+                spans.push(Span::raw(HINT_SEPARATOR));
+                line_width += separator_width;
+            }
+        }
+        spans.push(key.fg(key_color).bold());
+        spans.push(format!(" {description}").dim());
+        line_width += hint_width;
+    }
+    if !spans.is_empty() {
+        lines.push(Line::from(spans));
+    }
 }
 
 /// Displays wrapped key hints followed by the current status.
@@ -100,11 +112,11 @@ mod tests {
 
     #[test]
     fn groups_start_new_lines_and_hints_are_never_split() {
-        let wide = key_hint_lines(GROUPS, 200);
+        let wide = key_hint_lines(GROUPS, 200, Color::Cyan);
         assert_eq!(wide.len(), GROUPS.len());
         assert_eq!(text(&wide[0]), "i 입력   e 편집   Shift+←→ 날짜 이동");
 
-        let narrow = key_hint_lines(GROUPS, 10);
+        let narrow = key_hint_lines(GROUPS, 10, Color::Cyan);
         for (key, description) in GROUPS.iter().flat_map(|group| group.iter()) {
             let hint = format!("{key} {description}");
             assert!(

@@ -4,6 +4,7 @@ use tui_kit::keys::{is_shift_enter, text_edit_request};
 use tui_kit::mode::Mode;
 
 use crate::app::App;
+use crate::dialog::PopupKind;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -22,6 +23,11 @@ pub(crate) enum Action {
     ToggleDone,
     Delete,
     Undo,
+    Redo,
+    OpenSearch,
+    ClearSearch,
+    ToggleHideDone,
+    ToggleAppearance,
     Yank,
     SelectProject(usize),
     MoveProject(isize),
@@ -42,37 +48,51 @@ pub(crate) enum Flow {
 }
 
 pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
+    if let Some(popup) = &app.popup {
+        return popup_action(popup.kind, key);
+    }
+    if key.code == KeyCode::Tab {
+        return Some(Action::HoldTab);
+    }
+    held_tab_action(app, key)
+        .or_else(|| navigation_action(app, key))
+        .or_else(|| mode_action(app, key))
+}
+
+fn popup_action(kind: PopupKind, key: KeyEvent) -> Option<Action> {
     use Action::*;
-    use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
+
+    match key.code {
+        KeyCode::Esc => Some(PopupCancel),
+        KeyCode::Enter if is_shift_enter(key) && kind.is_multiline() => {
+            Some(PopupInput(InputRequest::InsertChar('\n')))
+        }
+        KeyCode::Enter => Some(PopupCommit),
+        _ => text_edit_request(key).map(PopupInput),
+    }
+}
+
+fn held_tab_action(app: &App, key: KeyEvent) -> Option<Action> {
+    if !app.tab_held {
+        return None;
+    }
+    match key.code {
+        KeyCode::Left => Some(Action::MoveToProject(-1)),
+        KeyCode::Right => Some(Action::MoveToProject(1)),
+        _ => None,
+    }
+}
+
+/// Arrow keys, which work the same in both modes.
+fn navigation_action(app: &App, key: KeyEvent) -> Option<Action> {
+    use Action::*;
+    use KeyCode::{Down, Left, Right, Up};
 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
-    if let Some(popup) = &app.popup {
-        return match key.code {
-            Esc => Some(PopupCancel),
-            Enter if is_shift_enter(key) && popup.kind.is_multiline() => {
-                Some(PopupInput(InputRequest::InsertChar('\n')))
-            }
-            Enter => Some(PopupCommit),
-            _ => text_edit_request(key).map(PopupInput),
-        };
-    }
-
-    if key.code == KeyCode::Tab {
-        return Some(HoldTab);
-    }
-    if app.tab_held {
-        match key.code {
-            Left => return Some(MoveToProject(-1)),
-            Right => return Some(MoveToProject(1)),
-            _ => {}
-        }
-    }
-
     let arrows_move_cursor = app.mode == Mode::Insert && !app.input.value().is_empty();
 
-    let nav = match key.code {
+    match key.code {
         Left if ctrl && shift => Some(MoveToProject(-1)),
         Right if ctrl && shift => Some(MoveToProject(1)),
         Up if shift => Some(Reorder(-1)),
@@ -84,41 +104,57 @@ pub(crate) fn map_key(app: &App, key: KeyEvent) -> Option<Action> {
         Left if !arrows_move_cursor => Some(Collapse),
         Right if !arrows_move_cursor => Some(Expand),
         _ => None,
-    };
-    if nav.is_some() {
-        return nav;
     }
+}
 
+fn mode_action(app: &App, key: KeyEvent) -> Option<Action> {
     match app.mode {
-        Mode::Insert => match key.code {
-            Esc => Some(EnterNormal),
-            Enter => Some(CommitInsert),
-            _ => text_edit_request(key).map(Input),
-        },
-        Mode::Normal => Some(match key.code {
-            Char('q') => Quit,
-            Char('i' | 'a') | Esc => EnterInsert,
-            Char('e') => OpenEdit,
-            Char('s') => OpenSubtask,
-            Char('d') => Delete,
-            Char('u') => Undo,
-            Char('y') => Yank,
-            Char('n') => OpenNewProject,
-            Char('r') => OpenRenameProject,
-            Char('x') => DeleteProject,
-            Char('<' | ',') => MoveToProject(-1),
-            Char('>' | '.') => MoveToProject(1),
-            Char('{' | '[') => MoveProject(-1),
-            Char('}' | ']') => MoveProject(1),
-            Char(c @ '1'..='5') => SelectProject(c as usize - '1' as usize),
-            Char(' ') => ToggleDone,
-            Char('j') => Select(1),
-            Char('k') => Select(-1),
-            Char('l') => Expand,
-            Char('h') => Collapse,
-            _ => return None,
-        }),
+        Mode::Insert => insert_mode_action(key),
+        Mode::Normal => normal_mode_action(app, key),
     }
+}
+
+fn insert_mode_action(key: KeyEvent) -> Option<Action> {
+    match key.code {
+        KeyCode::Esc => Some(Action::EnterNormal),
+        KeyCode::Enter => Some(Action::CommitInsert),
+        _ => text_edit_request(key).map(Action::Input),
+    }
+}
+
+fn normal_mode_action(app: &App, key: KeyEvent) -> Option<Action> {
+    use Action::*;
+    use KeyCode::{Char, Esc};
+
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    Some(match key.code {
+        Char('r') if ctrl => Redo,
+        Esc if app.is_filtering() => ClearSearch,
+        Char('/') => OpenSearch,
+        Char('c') => ToggleHideDone,
+        Char('T') => ToggleAppearance,
+        Char('q') => Quit,
+        Char('i' | 'a') | Esc => EnterInsert,
+        Char('e') => OpenEdit,
+        Char('s') => OpenSubtask,
+        Char('d') => Delete,
+        Char('u') => Undo,
+        Char('y') => Yank,
+        Char('n') => OpenNewProject,
+        Char('r') => OpenRenameProject,
+        Char('x') => DeleteProject,
+        Char('<' | ',') => MoveToProject(-1),
+        Char('>' | '.') => MoveToProject(1),
+        Char('{' | '[') => MoveProject(-1),
+        Char('}' | ']') => MoveProject(1),
+        Char(digit @ '1'..='5') => SelectProject(digit as usize - '1' as usize),
+        Char(' ') => ToggleDone,
+        Char('j') => Select(1),
+        Char('k') => Select(-1),
+        Char('l') => Expand,
+        Char('h') => Collapse,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -127,7 +163,7 @@ mod tests {
 
     use super::*;
     use crate::db::Store;
-    use crate::dialog::{Popup, PopupKind};
+    use crate::dialog::Popup;
     use crate::domain::ProjectId;
 
     fn app_with_popup(kind: PopupKind) -> App {

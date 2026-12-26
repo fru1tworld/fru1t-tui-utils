@@ -1,5 +1,7 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 
+const DAYS_PER_WEEK: usize = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CalendarWeek {
     start: NaiveDate,
@@ -7,9 +9,8 @@ pub(crate) struct CalendarWeek {
 
 impl CalendarWeek {
     pub(crate) fn containing(date: NaiveDate) -> Self {
-        let days_since_monday = i64::from(date.weekday().num_days_from_monday());
         Self {
-            start: date - Duration::days(days_since_monday),
+            start: date.week(Weekday::Mon).first_day(),
         }
     }
 
@@ -18,11 +19,15 @@ impl CalendarWeek {
     }
 
     pub(crate) fn end(self) -> NaiveDate {
-        self.start + Duration::days(6)
+        self.start.week(Weekday::Mon).last_day()
     }
 
     pub(crate) fn dates(self) -> impl Iterator<Item = NaiveDate> {
-        (0..7).map(move |offset| self.start + Duration::days(offset))
+        self.start.iter_days().take(DAYS_PER_WEEK)
+    }
+
+    pub(crate) fn contains(self, date: NaiveDate) -> bool {
+        (self.start()..=self.end()).contains(&date)
     }
 
     pub(crate) fn shifted(self, weeks: i64) -> Self {
@@ -32,14 +37,9 @@ impl CalendarWeek {
     }
 
     pub(crate) fn label(self) -> String {
-        let thursday = self.start + Duration::days(3);
-        let first = NaiveDate::from_ymd_opt(thursday.year(), thursday.month(), 1)
-            .expect("유효한 연월의 첫날");
-        let first_thursday_offset =
-            (Weekday::Thu.num_days_from_monday() + 7 - first.weekday().num_days_from_monday()) % 7;
-        let first_thursday = first + Duration::days(i64::from(first_thursday_offset));
-        let first_week = Self::containing(first_thursday);
-        let week_number = (self.start - first_week.start).num_weeks() + 1;
+        let thursday =
+            self.start + Duration::days(i64::from(Weekday::Thu.days_since(Weekday::Mon)));
+        let week_number = thursday.day0() / DAYS_PER_WEEK as u32 + 1;
 
         format!(
             "{}년 {}월 {}주차",
@@ -68,5 +68,33 @@ mod tests {
             CalendarWeek::containing(date(2026, 8, 31)).label(),
             "2026년 9월 1주차"
         );
+    }
+
+    #[test]
+    fn week_runs_from_monday_through_sunday() {
+        let week = CalendarWeek::containing(date(2026, 9, 6));
+
+        assert_eq!(week.start(), date(2026, 8, 31));
+        assert_eq!(week.end(), date(2026, 9, 6));
+        assert_eq!(week.dates().count(), 7);
+        assert_eq!(week.dates().last(), Some(date(2026, 9, 6)));
+        assert!(week.contains(date(2026, 9, 3)));
+        assert!(!week.contains(date(2026, 9, 7)));
+        assert_eq!(week.shifted(-1).start(), date(2026, 8, 24));
+    }
+
+    #[test]
+    fn week_number_counts_thursdays_within_the_month() {
+        let labels = [
+            (date(2026, 1, 1), "2026년 1월 1주차"),
+            (date(2025, 12, 29), "2026년 1월 1주차"),
+            (date(2026, 1, 31), "2026년 1월 5주차"),
+            (date(2026, 2, 1), "2026년 1월 5주차"),
+            (date(2026, 2, 2), "2026년 2월 1주차"),
+            (date(2024, 2, 29), "2024년 2월 5주차"),
+        ];
+        for (day, label) in labels {
+            assert_eq!(CalendarWeek::containing(day).label(), label, "{day}");
+        }
     }
 }

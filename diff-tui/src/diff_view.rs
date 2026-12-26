@@ -1,14 +1,16 @@
+mod prepare;
+
 use std::{
     collections::BTreeSet,
-    iter,
     path::Path,
     time::{Duration, Instant},
 };
 
 use ratatui::{style::Style, text::Line};
 
+use self::prepare::{PreparedLine, Side, hunk_indents, prepare_line};
 use crate::{
-    appearance::Appearance,
+    appearance::{self, Appearance, Palette},
     git::{Change, DiffLine, LineKind, Sources},
     matching::{align_lines, changed_words},
     syntax::{HighlightedSource, SyntaxEngine},
@@ -17,20 +19,10 @@ use crate::{
 
 pub const SPLIT_GUTTER: u16 = 8;
 pub const UNIFIED_GUTTER: u16 = 14;
+const PANEL_BORDERS: u16 = 2;
 const SPLIT_CONTINUATION: &str = "      > ";
 const UNIFIED_CONTINUATION: &str = "            > ";
 const ALIGNMENT_BUDGET: Duration = Duration::from_millis(200);
-const FILE_HEADER_PREFIXES: [&str; 8] = [
-    "diff --git ",
-    "index ",
-    "--- ",
-    "+++ ",
-    "rename from ",
-    "rename to ",
-    "copy from ",
-    "copy to ",
-];
-
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     #[default]
@@ -70,21 +62,6 @@ impl Indentation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Before,
-    After,
-}
-
-impl Side {
-    fn pick<T>(self, before: T, after: T) -> T {
-        match self {
-            Self::Before => before,
-            Self::After => after,
-        }
-    }
-}
-
 pub struct Cell {
     pub gutter: String,
     pub code: Line<'static>,
@@ -99,35 +76,6 @@ pub struct Row {
     pub starts_hunk: bool,
 }
 
-struct PreparedLine {
-    kind: LineKind,
-    old: Option<usize>,
-    new: Option<usize>,
-    before: Code,
-    after: Code,
-}
-
-impl PreparedLine {
-    fn is_file_header(&self) -> bool {
-        self.kind == LineKind::Header
-            && FILE_HEADER_PREFIXES
-                .iter()
-                .any(|prefix| self.before.text.starts_with(prefix))
-    }
-
-    fn is_missing_newline_note(&self) -> bool {
-        self.before.text.starts_with("\\ No newline")
-    }
-
-    fn displayed_code(&self) -> &Code {
-        if self.new.is_some() {
-            &self.after
-        } else {
-            &self.before
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LayoutKey {
     width: u16,
@@ -136,7 +84,6 @@ struct LayoutKey {
     guides: IndentGuides,
 }
 
-#[derive(Default)]
 pub struct DiffDisplay {
     pub mode: ViewMode,
     pub indentation: Indentation,
@@ -148,6 +95,23 @@ pub struct DiffDisplay {
     pairs: Vec<(Option<usize>, Option<usize>)>,
     hunk_indents: Vec<usize>,
     laid_out_for: Option<LayoutKey>,
+}
+
+impl Default for DiffDisplay {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::default(),
+            indentation: Indentation::default(),
+            guides: IndentGuides::default(),
+            appearance: appearance::DEFAULT,
+            rows: Vec::new(),
+            language: String::new(),
+            lines: Vec::new(),
+            pairs: Vec::new(),
+            hunk_indents: Vec::new(),
+            laid_out_for: None,
+        }
+    }
 }
 
 impl DiffDisplay {
@@ -235,20 +199,15 @@ impl DiffDisplay {
     }
 
     fn unified_rows(&self, width: u16) -> Vec<Row> {
-        let width = usize::from(width.saturating_sub(2 + UNIFIED_GUTTER)).max(1);
+        let width = code_width(width, UNIFIED_GUTTER);
         self.lines
             .iter()
             .enumerate()
             .filter(|(_, line)| !line.is_file_header())
             .flat_map(|(index, line)| {
-                let side = if line.new.is_none() {
-                    Side::Before
-                } else {
-                    Side::After
-                };
                 let old = number_label(line.old);
                 let new = number_label(line.new);
-                self.wrapped_code(index, side, width)
+                self.wrapped_code(index, line.displayed_side(), width)
                     .into_iter()
                     .enumerate()
                     .map(move |(part, code)| {
@@ -274,8 +233,8 @@ impl DiffDisplay {
     }
 
     fn split_rows(&self, width: u16) -> Vec<Row> {
-        let left_width = usize::from((width / 2).saturating_sub(2 + SPLIT_GUTTER)).max(1);
-        let right_width = usize::from((width - width / 2).saturating_sub(2 + SPLIT_GUTTER)).max(1);
+        let left_width = code_width(width / 2, SPLIT_GUTTER);
+        let right_width = code_width(width - width / 2, SPLIT_GUTTER);
         let mut rows = Vec::new();
         for &(left, right) in &self.pairs {
             let left_cells = left
@@ -321,7 +280,7 @@ impl DiffDisplay {
 
     fn wrapped_code(&self, index: usize, side: Side, width: usize) -> Vec<Line<'static>> {
         let line = &self.lines[index];
-        let code = side.pick(&line.before, &line.after);
+        let code = line.code(side);
         let trim = match self.indentation {
             Indentation::Full => 0,
             Indentation::Compact => self.hunk_indents[index],
@@ -351,52 +310,32 @@ impl DiffDisplay {
     }
 
     fn pair_change_block(&mut self, start: usize, deadline: Instant) -> usize {
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        let mut old_notes = Vec::new();
-        let mut new_notes = Vec::new();
-        let mut previous = LineKind::Context;
-        let mut end = start;
-        while let Some(line) = self.lines.get(end)
-            && (line.kind.is_change() || line.is_missing_newline_note())
-        {
-            match line.kind {
-                LineKind::Removed => {
-                    removed.push(end);
-                    previous = LineKind::Removed;
-                }
-                LineKind::Added => {
-                    added.push(end);
-                    previous = LineKind::Added;
-                }
-                _ if previous == LineKind::Removed => old_notes.push(end),
-                _ => new_notes.push(end),
-            }
-            end += 1;
-        }
-        let old: Vec<_> = removed
+        let block = ChangeBlock::starting_at(&self.lines, start);
+        let old: Vec<_> = block
+            .removed
             .iter()
             .map(|&index| self.lines[index].before.text.as_str())
             .collect();
-        let new: Vec<_> = added
+        let new: Vec<_> = block
+            .added
             .iter()
             .map(|&index| self.lines[index].after.text.as_str())
             .collect();
         for (left, right) in align_lines(&old, &new, deadline) {
-            let left = left.map(|position| removed[position]);
-            let right = right.map(|position| added[position]);
+            let left = left.map(|position| block.removed[position]);
+            let right = right.map(|position| block.added[position]);
             if let (Some(left), Some(right)) = (left, right) {
                 self.emphasize_changed_words(left, right, deadline);
             }
             self.pairs.push((left, right));
         }
-        for position in 0..old_notes.len().max(new_notes.len()) {
+        for position in 0..block.old_notes.len().max(block.new_notes.len()) {
             self.pairs.push((
-                old_notes.get(position).copied(),
-                new_notes.get(position).copied(),
+                block.old_notes.get(position).copied(),
+                block.new_notes.get(position).copied(),
             ));
         }
-        end
+        block.end
     }
 
     fn emphasize_changed_words(&mut self, removed: usize, added: usize, deadline: Instant) {
@@ -405,7 +344,7 @@ impl DiffDisplay {
             &self.lines[added].after.text,
             deadline,
         );
-        let palette = self.appearance.palette();
+        let palette = Palette::of(self.appearance);
         self.lines[removed]
             .before
             .emphasize(&old, Style::new().bg(palette.removed_word).bold());
@@ -415,105 +354,46 @@ impl DiffDisplay {
     }
 }
 
-fn prepare_line(
-    line: &DiffLine,
-    following: &[DiffLine],
-    change: &Change,
-    [before, after]: [&HighlightedSource; 2],
-) -> PreparedLine {
-    let (before_code, after_code) = match line.kind {
-        LineKind::Hunk => {
-            let old_function = enclosing_function(before, following, Side::Before);
-            let new_function = enclosing_function(after, following, Side::After);
-            (
-                hunk_header(&line.text, old_function.or(new_function)),
-                hunk_header(&line.text, new_function.or(old_function)),
-            )
+/// 연속한 삭제/추가 줄과, 그 사이에 끼는 "No newline" 안내 줄의 인덱스.
+#[derive(Default)]
+struct ChangeBlock {
+    removed: Vec<usize>,
+    added: Vec<usize>,
+    old_notes: Vec<usize>,
+    new_notes: Vec<usize>,
+    end: usize,
+}
+
+impl ChangeBlock {
+    fn starting_at(lines: &[PreparedLine], start: usize) -> Self {
+        let mut block = Self {
+            end: start,
+            ..Self::default()
+        };
+        let mut previous = LineKind::Context;
+        while let Some(line) = lines.get(block.end)
+            && (line.kind.is_change() || line.is_missing_newline_note())
+        {
+            match line.kind {
+                LineKind::Removed => {
+                    block.removed.push(block.end);
+                    previous = LineKind::Removed;
+                }
+                LineKind::Added => {
+                    block.added.push(block.end);
+                    previous = LineKind::Added;
+                }
+                _ if previous == LineKind::Removed => block.old_notes.push(block.end),
+                _ => block.new_notes.push(block.end),
+            }
+            block.end += 1;
         }
-        LineKind::Header => {
-            let move_summary = line
-                .text
-                .strip_prefix("similarity index ")
-                .and_then(|similarity| change.move_summary(similarity));
-            let text = move_summary.as_deref().unwrap_or(&line.text);
-            (Code::plain(text), Code::plain(text))
-        }
-        LineKind::Context | LineKind::Added | LineKind::Removed => {
-            let text = &line.text[1..];
-            let highlighted_or_plain = |source: &HighlightedSource, number: Option<usize>| {
-                highlight_matching_diff(source, number, text)
-                    .cloned()
-                    .unwrap_or_else(|| Code::plain(text))
-            };
-            (
-                highlighted_or_plain(before, line.old),
-                highlighted_or_plain(after, line.new),
-            )
-        }
-    };
-    PreparedLine {
-        kind: line.kind,
-        old: line.old,
-        new: line.new,
-        before: before_code,
-        after: after_code,
+        block
     }
 }
 
-fn highlight_matching_diff<'a>(
-    source: &'a HighlightedSource,
-    number: Option<usize>,
-    diff_text: &str,
-) -> Option<&'a Code> {
-    source
-        .lines
-        .get(&number?)
-        .filter(|code| code.text == diff_text)
-}
-
-fn enclosing_function<'a>(
-    source: &'a HighlightedSource,
-    following: &[DiffLine],
-    side: Side,
-) -> Option<&'a str> {
-    following
-        .iter()
-        .take_while(|line| line.kind != LineKind::Hunk)
-        .filter(|line| line.kind.is_change())
-        .find_map(|line| {
-            let number = side.pick(line.old, line.new)?;
-            highlight_matching_diff(source, Some(number), line.text.get(1..)?)?;
-            Some(source.enclosing_functions.get(&number))
-        })
-        .flatten()
-        .map(String::as_str)
-}
-
-fn hunk_header(header: &str, function: Option<&str>) -> Code {
-    match function {
-        Some(function) if !header.ends_with(function) => {
-            let separator = if header.ends_with("@@") { " " } else { " / " };
-            Code::plain(format!("{header}{separator}{function}"))
-        }
-        _ => Code::plain(header),
-    }
-}
-
-fn hunk_indents(lines: &[PreparedLine]) -> Vec<usize> {
-    lines
-        .chunk_by(|_, next| next.kind != LineKind::Hunk)
-        .flat_map(|hunk| {
-            let indent = hunk
-                .iter()
-                .filter(|line| line.kind.is_code())
-                .map(PreparedLine::displayed_code)
-                .filter(|code| !code.text.trim().is_empty())
-                .map(Code::indent)
-                .min()
-                .unwrap_or(0);
-            iter::repeat_n(indent, hunk.len())
-        })
-        .collect()
+fn code_width(pane_width: u16, gutter: u16) -> usize {
+    usize::from(pane_width.saturating_sub(PANEL_BORDERS + gutter)).max(1)
 }
 
 fn number_label(number: Option<usize>) -> String {

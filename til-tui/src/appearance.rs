@@ -1,11 +1,7 @@
 use ratatui::style::Color;
+use tui_kit::appearance::Appearance;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(crate) enum Appearance {
-    #[default]
-    Dark,
-    Light,
-}
+pub(crate) const DEFAULT_APPEARANCE: Appearance = Appearance::Dark;
 
 pub(crate) struct Palette {
     pub(crate) accent: Color,
@@ -25,38 +21,9 @@ const LIGHT: Palette = Palette {
     status: Color::Rgb(188, 76, 0),
 };
 
-impl Appearance {
-    const ALL: [Self; 2] = [Self::Dark, Self::Light];
-
-    pub(crate) fn toggled(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-
-    pub(crate) fn display_name(self) -> &'static str {
-        match self {
-            Self::Dark => "다크",
-            Self::Light => "라이트",
-        }
-    }
-
-    pub(crate) fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|theme| theme.label() == label)
-    }
-
-    pub(crate) fn palette(self) -> &'static Palette {
-        match self {
-            Self::Dark => &DARK,
-            Self::Light => &LIGHT,
-        }
+pub(crate) fn palette(appearance: Appearance) -> &'static Palette {
+    match appearance {
+        Appearance::Dark => &DARK,
+        Appearance::Light => &LIGHT,
     }
 }

@@ -2,37 +2,37 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend};
+use tempfile::TempDir;
 
 use crate::{
     app::{App, Dialog, TestFiles},
     diff_view::{DiffDisplay, Indentation},
-    git::{Change, ChangeStatus, LineKind, Mode, Repository, Snapshot, Whitespace},
+    git::{
+        BranchBase, Change, ChangeStatus, ContextLines, DiffLine, LineCount, LineKind, Mode,
+        Repository, Snapshot, Whitespace,
+    },
+    settings::Settings,
 };
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     root: PathBuf,
+    _directory: TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "diff-tui-{}-{suffix}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let fixture = Self { root };
+        let directory = tempfile::Builder::new()
+            .prefix("diff-tui-")
+            .tempdir()
+            .unwrap();
+        let fixture = Self {
+            root: directory.path().to_owned(),
+            _directory: directory,
+        };
         fixture.git(&["init", "-b", "main"]);
         fixture
     }
@@ -67,6 +67,14 @@ impl Fixture {
         fs::write(path, content).unwrap();
     }
 
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.root.join(path)).unwrap()
+    }
+
+    fn index(&self) -> Vec<u8> {
+        fs::read(self.root.join(".git/index")).unwrap()
+    }
+
     fn commit(&self) {
         self.git(&["add", "--all"]);
         self.git(&["commit", "-m", "fixture"]);
@@ -77,10 +85,75 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+fn key(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        app.handle(key(ch)).unwrap();
     }
+}
+
+fn refresh(app: &mut App) {
+    let request = app.refresh_request();
+    let update = request.read(&app.repo);
+    app.apply_refresh(request, update);
+    assert!(app.refresh_error.is_none(), "{:?}", app.refresh_error);
+}
+
+fn branches(from: &str, to: &str) -> Mode {
+    Mode::Branches {
+        from: from.into(),
+        to: to.into(),
+        base: BranchBase::Tip,
+    }
+}
+
+fn merge_base_branches(from: &str, to: &str) -> Mode {
+    Mode::Branches {
+        from: from.into(),
+        to: to.into(),
+        base: BranchBase::MergeBase,
+    }
+}
+
+fn change_at<'a>(snapshot: &'a Snapshot, path: &str) -> &'a Change {
+    snapshot
+        .changes
+        .iter()
+        .find(|change| change.path == Path::new(path))
+        .unwrap()
+}
+
+fn has_line(patch: &[DiffLine], text: &str) -> bool {
+    patch.iter().any(|line| line.text == text)
+}
+
+fn displayed_hunk_headers(repo: &Repository, snapshot: &Snapshot, change: &Change) -> Vec<String> {
+    let patch = repo
+        .patch(
+            snapshot,
+            change,
+            Whitespace::Ignored,
+            ContextLines::default(),
+        )
+        .unwrap();
+    let sources = repo.sources(snapshot, change).unwrap();
+    let mut display = DiffDisplay::default();
+    display.indentation = Indentation::Full;
+    assert_eq!(display.load(&patch, change, &sources), None);
+    display.layout(500);
+    display
+        .rows
+        .iter()
+        .filter(|row| row.starts_hunk)
+        .map(|row| row.left.as_ref().unwrap().code.to_string())
+        .collect()
 }
 
 #[test]
@@ -115,17 +188,13 @@ fn working_staged_and_unstaged_are_distinct() {
     app.handle(key('t')).unwrap();
     assert_eq!(app.visible.len(), 4);
     app.handle(key('/')).unwrap();
-    for ch in "example".chars() {
-        app.handle(key(ch)).unwrap();
-    }
-    app.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    type_text(&mut app, "example");
+    press(&mut app, KeyCode::Enter);
     assert_eq!(app.visible.len(), 1);
     app.handle(key('t')).unwrap();
     assert!(app.visible.is_empty());
     assert!(app.preview.patch.is_empty());
-    app.handle(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Esc);
     assert_eq!(app.visible.len(), 3);
 }
 
@@ -138,13 +207,39 @@ fn untracked_files_render_without_changing_the_index() {
     fixture.write("src/new file.rs", "first\nsecond");
     fixture.write("empty.txt", "");
     fixture.write("binary.dat", b"\0binary");
-    let index = fs::read(fixture.root.join(".git/index")).unwrap();
+    let index = fixture.index();
     let repo = fixture.repository();
     let snapshot = repo.snapshot(&Mode::Working).unwrap();
     assert_eq!(snapshot.changes.len(), 3);
+    let counts: Vec<_> = snapshot
+        .changes
+        .iter()
+        .zip(&snapshot.line_counts)
+        .map(|(change, count)| (change.path.to_str().unwrap(), *count))
+        .collect();
+    let lines = |additions, deletions| LineCount::Lines {
+        additions,
+        deletions,
+    };
+    assert_eq!(
+        counts,
+        [
+            ("binary.dat", LineCount::Binary),
+            ("empty.txt", lines(0, 0)),
+            ("src/new file.rs", lines(2, 0)),
+        ]
+    );
+    assert_eq!(snapshot.line_totals(), (2, 0));
     for change in &snapshot.changes {
         assert_eq!(change.status, ChangeStatus::Untracked);
-        let patch = repo.patch(&snapshot, change, Whitespace::Compared).unwrap();
+        let patch = repo
+            .patch(
+                &snapshot,
+                change,
+                Whitespace::Compared,
+                ContextLines::default(),
+            )
+            .unwrap();
         match change.path.to_str().unwrap() {
             "src/new file.rs" => {
                 let added: Vec<_> = patch
@@ -164,15 +259,12 @@ fn untracked_files_render_without_changing_the_index() {
         }
     }
     assert!(
-        repo.snapshot(&Mode::Branches {
-            from: "HEAD".into(),
-            to: "HEAD".into(),
-        })
-        .unwrap()
-        .changes
-        .is_empty()
+        repo.snapshot(&branches("HEAD", "HEAD"))
+            .unwrap()
+            .changes
+            .is_empty()
     );
-    assert_eq!(fs::read(fixture.root.join(".git/index")).unwrap(), index);
+    assert_eq!(fixture.index(), index);
 }
 
 #[test]
@@ -185,15 +277,15 @@ fn polling_tracks_untracked_files_and_staging_with_test_filter() {
     assert_eq!(app.visible.len(), 1);
     assert_eq!(app.hidden_test_count(), 1);
     assert_eq!(app.selected().unwrap().status, ChangeStatus::Untracked);
-    assert!(app.preview.patch.iter().any(|line| line.text == "+first"));
+    assert!(has_line(&app.preview.patch, "+first"));
     fixture.write("src/new.rs", "second\n");
     refresh(&mut app);
-    assert!(app.preview.patch.iter().any(|line| line.text == "+second"));
+    assert!(has_line(&app.preview.patch, "+second"));
     fixture.git(&["add", "src/new.rs"]);
     refresh(&mut app);
     assert_eq!(app.visible.len(), 1);
     assert_eq!(app.selected().unwrap().status, ChangeStatus::Added);
-    assert!(app.preview.patch.iter().any(|line| line.text == "+second"));
+    assert!(has_line(&app.preview.patch, "+second"));
     fixture.git(&["rm", "--cached", "src/new.rs"]);
     fs::remove_file(fixture.root.join("src/new.rs")).unwrap();
     refresh(&mut app);
@@ -212,9 +304,14 @@ fn staged_deletion_with_recreated_file_is_not_duplicated() {
     let snapshot = repo.snapshot(&Mode::Working).unwrap();
     assert_eq!(snapshot.changes.len(), 1);
     let patch = repo
-        .patch(&snapshot, &snapshot.changes[0], Whitespace::Compared)
+        .patch(
+            &snapshot,
+            &snapshot.changes[0],
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
         .unwrap();
-    assert!(patch.iter().any(|line| line.text == "+replacement"));
+    assert!(has_line(&patch, "+replacement"));
 }
 
 #[test]
@@ -385,17 +482,12 @@ fn hunk_headers_find_language_specific_declarations() {
     }
     fixture.commit();
     for (path, _, _, _, _) in cases {
-        let source = fs::read_to_string(fixture.root.join(path)).unwrap();
-        fixture.write(path, source.replace("before", "after"));
+        fixture.write(path, fixture.read(path).replace("before", "after"));
     }
     let repo = fixture.repository();
     let snapshot = repo.snapshot(&Mode::Working).unwrap();
     for (path, _, _, _, declaration) in cases {
-        let change = snapshot
-            .changes
-            .iter()
-            .find(|change| change.path == Path::new(path))
-            .unwrap();
+        let change = change_at(&snapshot, path);
         let headers = displayed_hunk_headers(&repo, &snapshot, change);
         assert_eq!(headers.len(), 1, "{path}: {headers:?}");
         assert!(headers[0].ends_with(declaration), "{path}: {}", headers[0]);
@@ -428,36 +520,16 @@ fn hunk_headers_follow_comparison_sources_and_renames() {
     fixture.write("client.kt", source.replace("before", "after"));
     fixture.git(&["mv", "client.kt", "client.txt"]);
     fixture.commit();
-    let branches = repo
-        .snapshot(&Mode::Branches {
-            from: "HEAD~1".into(),
-            to: "HEAD".into(),
-        })
-        .unwrap();
+    let between = repo.snapshot(&branches("HEAD~1", "HEAD")).unwrap();
     assert_eq!(
-        branches.changes[0].old_path.as_deref(),
+        between.changes[0].old_path.as_deref(),
         Some(Path::new("client.kt"))
     );
-    let headers = displayed_hunk_headers(&repo, &branches, &branches.changes[0]);
+    let headers = displayed_hunk_headers(&repo, &between, &between.changes[0]);
     assert!(
         headers[0].ends_with("private fun approve() {"),
         "{headers:?}"
     );
-}
-
-fn displayed_hunk_headers(repo: &Repository, snapshot: &Snapshot, change: &Change) -> Vec<String> {
-    let patch = repo.patch(snapshot, change, Whitespace::Ignored).unwrap();
-    let sources = repo.sources(snapshot, change).unwrap();
-    let mut display = DiffDisplay::default();
-    display.indentation = Indentation::Full;
-    assert_eq!(display.load(&patch, change, &sources), None);
-    display.layout(500);
-    display
-        .rows
-        .iter()
-        .filter(|row| row.starts_hunk)
-        .map(|row| row.left.as_ref().unwrap().code.to_string())
-        .collect()
 }
 
 #[test]
@@ -479,8 +551,7 @@ fn hunk_header_fallback_preserves_attribute_drivers_binary_and_unknown_files() {
     }
     fixture.commit();
     for path in ["custom.kt", "builtin.py", "binary.kt", "unknown.xyz"] {
-        let source = fs::read_to_string(fixture.root.join(path)).unwrap();
-        fixture.write(path, source.replace("before", "after"));
+        fixture.write(path, fixture.read(path).replace("before", "after"));
     }
     let config_before = fs::read(fixture.root.join(".git/config")).unwrap();
     let attributes_before = fs::read(fixture.root.join(".gitattributes")).unwrap();
@@ -491,12 +562,15 @@ fn hunk_header_fallback_preserves_attribute_drivers_binary_and_unknown_files() {
         ("builtin.py", "@@ def approve():"),
         ("unknown.xyz", "@@ Original context"),
     ] {
-        let change = snapshot
-            .changes
-            .iter()
-            .find(|change| change.path == Path::new(path))
+        let change = change_at(&snapshot, path);
+        let patch = repo
+            .patch(
+                &snapshot,
+                change,
+                Whitespace::Compared,
+                ContextLines::default(),
+            )
             .unwrap();
-        let patch = repo.patch(&snapshot, change, Whitespace::Compared).unwrap();
         assert!(
             patch
                 .iter()
@@ -504,12 +578,15 @@ fn hunk_header_fallback_preserves_attribute_drivers_binary_and_unknown_files() {
             "{path}: {patch:?}"
         );
     }
-    let binary = snapshot
-        .changes
-        .iter()
-        .find(|change| change.path == Path::new("binary.kt"))
+    let binary = change_at(&snapshot, "binary.kt");
+    let patch = repo
+        .patch(
+            &snapshot,
+            binary,
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
         .unwrap();
-    let patch = repo.patch(&snapshot, binary, Whitespace::Compared).unwrap();
     assert!(
         patch
             .iter()
@@ -542,14 +619,9 @@ fn branch_comparison_uses_both_tips_and_preserves_worktree() {
     fixture.write("src/main.rs", "uncommitted, must survive\n");
     let head = fixture.git(&["rev-parse", "HEAD"]);
     let status = fixture.git(&["status", "--porcelain=v1"]);
-    let index = fs::read(fixture.root.join(".git/index")).unwrap();
+    let index = fixture.index();
     let repo = fixture.repository();
-    let snapshot = repo
-        .snapshot(&Mode::Branches {
-            from: "main".into(),
-            to: "feature".into(),
-        })
-        .unwrap();
+    let snapshot = repo.snapshot(&branches("main", "feature")).unwrap();
     assert!(
         snapshot
             .changes
@@ -557,54 +629,38 @@ fn branch_comparison_uses_both_tips_and_preserves_worktree() {
             .any(|change| change.path == Path::new("main-only.txt")
                 && change.status == ChangeStatus::Deleted)
     );
-    let change = snapshot
-        .changes
-        .iter()
-        .find(|change| change.path == Path::new("src/main.rs"))
+    let change = change_at(&snapshot, "src/main.rs");
+    let patch = repo
+        .patch(
+            &snapshot,
+            change,
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
         .unwrap();
-    let patch = repo.patch(&snapshot, change, Whitespace::Compared).unwrap();
     assert!(
         patch
             .iter()
             .any(|line| line.kind == LineKind::Added && line.text == "+new")
     );
     assert!(!patch.iter().any(|line| line.text.contains("uncommitted")));
-    assert!(
-        repo.snapshot(&Mode::Branches {
-            from: "missing-branch".into(),
-            to: "main".into(),
-        })
-        .is_err()
-    );
-    assert!(
-        repo.snapshot(&Mode::Branches {
-            from: "--output=bad".into(),
-            to: "main".into(),
-        })
-        .is_err()
-    );
-    assert_eq!(fs::read(fixture.root.join(".git/index")).unwrap(), index);
+    assert!(repo.snapshot(&branches("missing-branch", "main")).is_err());
+    assert!(repo.snapshot(&branches("--output=bad", "main")).is_err());
+    assert_eq!(fixture.index(), index);
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(fixture.git(&["status", "--porcelain=v1"]), status);
-    assert_eq!(
-        fs::read_to_string(fixture.root.join("src/main.rs")).unwrap(),
-        "uncommitted, must survive\n"
-    );
+    assert_eq!(fixture.read("src/main.rs"), "uncommitted, must survive\n");
 
     let mut app = App::new(repo, Mode::Working, TestFiles::Hidden).unwrap();
     app.handle(key('b')).unwrap();
     assert!(matches!(app.dialog, Some(Dialog::Branches(_))));
-    for ch in "main".chars() {
-        app.handle(key(ch)).unwrap();
-    }
-    app.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    for ch in "feature".chars() {
-        app.handle(key(ch)).unwrap();
-    }
-    app.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(matches!(&app.mode, Mode::Branches { from, to } if from == "main" && to == "feature"));
+    type_text(&mut app, "main");
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, "feature");
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.mode, Mode::Branches { from, to, .. } if from == "main" && to == "feature")
+    );
     assert!(app.dialog.is_none());
     assert_eq!(app.hidden_test_count(), 1);
     app.handle(key('w')).unwrap();
@@ -622,13 +678,14 @@ fn unborn_head_uses_empty_tree_without_writing_it() {
     let snapshot = repo.snapshot(&Mode::Working).unwrap();
     assert_eq!(snapshot.changes.len(), 1);
     let patch = repo
-        .patch(&snapshot, &snapshot.changes[0], Whitespace::Compared)
+        .patch(
+            &snapshot,
+            &snapshot.changes[0],
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
         .unwrap();
-    assert!(
-        patch
-            .iter()
-            .any(|line| line.text == "+latest working content")
-    );
+    assert!(has_line(&patch, "+latest working content"));
     let index = repo.snapshot(&Mode::Staged).unwrap();
     assert_eq!(index.changes.len(), 1);
 }
@@ -656,31 +713,38 @@ fn renamed_deleted_binary_and_literal_paths_have_previews() {
         .unwrap();
     assert_eq!(renamed.path, PathBuf::from("src/new name.rs"));
     assert!(
-        repo.patch(&snapshot, renamed, Whitespace::Compared)
-            .unwrap()
-            .iter()
-            .any(|line| line.text.starts_with("rename to"))
-    );
-    let binary = snapshot
-        .changes
+        repo.patch(
+            &snapshot,
+            renamed,
+            Whitespace::Compared,
+            ContextLines::default()
+        )
+        .unwrap()
         .iter()
-        .find(|change| change.path == Path::new("src/data.bin"))
-        .unwrap();
+        .any(|line| line.text.starts_with("rename to"))
+    );
+    let binary = change_at(&snapshot, "src/data.bin");
     assert!(
-        repo.patch(&snapshot, binary, Whitespace::Compared)
-            .unwrap()
-            .iter()
-            .any(|line| line.text.contains("Binary files"))
-    );
-    let literal = snapshot
-        .changes
+        repo.patch(
+            &snapshot,
+            binary,
+            Whitespace::Compared,
+            ContextLines::default()
+        )
+        .unwrap()
         .iter()
-        .find(|change| change.path == Path::new("src/[literal].rs"))
-        .unwrap();
+        .any(|line| line.text.contains("Binary files"))
+    );
+    let literal = change_at(&snapshot, "src/[literal].rs");
     let patch = repo
-        .patch(&snapshot, literal, Whitespace::Compared)
+        .patch(
+            &snapshot,
+            literal,
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
         .unwrap();
-    assert!(patch.iter().any(|line| line.text == "+new literal"));
+    assert!(has_line(&patch, "+new literal"));
     assert!(!patch.iter().any(|line| line.text.contains("other change")));
     assert!(
         snapshot
@@ -688,10 +752,6 @@ fn renamed_deleted_binary_and_literal_paths_have_previews() {
             .iter()
             .any(|change| change.status == ChangeStatus::Deleted)
     );
-}
-
-fn key(ch: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
 }
 
 #[test]
@@ -721,13 +781,6 @@ fn highlighting_sources_follow_each_comparison_and_rename() {
     assert_eq!(sources.new.as_deref(), Some("working\n"));
 }
 
-fn refresh(app: &mut App) {
-    let request = app.refresh_request();
-    let update = request.read(&app.repo);
-    app.apply_refresh(request, update);
-    assert!(app.refresh_error.is_none(), "{:?}", app.refresh_error);
-}
-
 #[test]
 fn polling_preserves_review_position_and_reuses_unchanged_layout() {
     use crate::app::Focus;
@@ -754,7 +807,7 @@ fn polling_preserves_review_position_and_reuses_unchanged_layout() {
     let line = app.display.line_at_row(app.scroll);
     let old_line = app.preview.patch[line].old;
     let head = fixture.git(&["rev-parse", "HEAD"]);
-    let index = fs::read(fixture.root.join(".git/index")).unwrap();
+    let index = fixture.index();
 
     refresh(&mut app);
     assert_eq!(app.display.rows.as_ptr(), rows);
@@ -775,26 +828,17 @@ fn polling_preserves_review_position_and_reuses_unchanged_layout() {
     assert_eq!(app.query, "src/");
     assert!(app.searching);
     assert!(matches!(app.dialog, Some(Dialog::Help)));
-    assert!(
-        app.preview
-            .patch
-            .iter()
-            .any(|line| line.text == "+second 40")
-    );
+    assert!(has_line(&app.preview.patch, "+second 40"));
 
     let rows = app.display.rows.as_ptr();
-    app.handle(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Esc);
     app.searching = false;
     app.handle(key('r')).unwrap();
     assert_eq!(app.display.rows.as_ptr(), rows);
     assert_eq!(app.scroll, 25);
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
-    assert_eq!(fs::read(fixture.root.join(".git/index")).unwrap(), index);
-    assert_eq!(
-        fs::read_to_string(fixture.root.join("src/b.rs")).unwrap(),
-        content("second")
-    );
+    assert_eq!(fixture.index(), index);
+    assert_eq!(fixture.read("src/b.rs"), content("second"));
 }
 
 #[test]
@@ -816,7 +860,7 @@ fn polling_tracks_new_and_disappearing_changes_with_test_filter() {
     fixture.write("src/a.rs", "base\n");
     refresh(&mut app);
     assert_eq!(app.selected().unwrap().path, Path::new("src/b.rs"));
-    assert!(app.preview.patch.iter().any(|line| line.text == "+new b"));
+    assert!(has_line(&app.preview.patch, "+new b"));
     fixture.write("src/b.rs", "base\n");
     refresh(&mut app);
     assert!(app.visible.is_empty());
@@ -837,24 +881,14 @@ fn polling_tracks_index_updates_and_discards_superseded_results() {
     let mut app = App::new(fixture.repository(), Mode::Staged, TestFiles::Hidden).unwrap();
     fixture.git(&["add", "src/a.rs"]);
     refresh(&mut app);
-    assert!(
-        app.preview
-            .patch
-            .iter()
-            .any(|line| line.text == "+working a")
-    );
+    assert!(has_line(&app.preview.patch, "+working a"));
 
     let request = app.refresh_request();
     let update = request.read(&app.repo);
     app.handle(key('n')).unwrap();
     app.apply_refresh(request, update);
     assert_eq!(app.selected().unwrap().path, Path::new("src/b.rs"));
-    assert!(
-        app.preview
-            .patch
-            .iter()
-            .any(|line| line.text == "+staged b")
-    );
+    assert!(has_line(&app.preview.patch, "+staged b"));
 
     let request = app.refresh_request();
     let update = request.read(&app.repo);
@@ -864,18 +898,8 @@ fn polling_tracks_index_updates_and_discards_superseded_results() {
     assert!(app.visible.is_empty());
     fixture.write("src/a.rs", "latest working a\n");
     refresh(&mut app);
-    assert!(
-        app.preview
-            .patch
-            .iter()
-            .any(|line| line.text == "-working a")
-    );
-    assert!(
-        app.preview
-            .patch
-            .iter()
-            .any(|line| line.text == "+latest working a")
-    );
+    assert!(has_line(&app.preview.patch, "-working a"));
+    assert!(has_line(&app.preview.patch, "+latest working a"));
 }
 
 #[test]
@@ -888,17 +912,14 @@ fn polling_follows_branch_tips_and_recovers_from_missing_ref() {
     fixture.commit();
     let mut app = App::new(
         fixture.repository(),
-        Mode::Branches {
-            from: "main".into(),
-            to: "feature".into(),
-        },
+        branches("main", "feature"),
         TestFiles::Hidden,
     )
     .unwrap();
     fixture.write("src/a.rs", "second\n");
     fixture.commit();
     refresh(&mut app);
-    assert!(app.preview.patch.iter().any(|line| line.text == "+second"));
+    assert!(has_line(&app.preview.patch, "+second"));
     fixture.git(&["checkout", "main"]);
     let tip = fixture.git(&["rev-parse", "feature"]);
     fixture.git(&["branch", "-D", "feature"]);
@@ -906,10 +927,10 @@ fn polling_follows_branch_tips_and_recovers_from_missing_ref() {
     let update = request.read(&app.repo);
     app.apply_refresh(request, update);
     assert!(app.refresh_error.is_some());
-    assert!(app.preview.patch.iter().any(|line| line.text == "+second"));
+    assert!(has_line(&app.preview.patch, "+second"));
     fixture.git(&["branch", "feature", tip.trim()]);
     refresh(&mut app);
-    assert!(app.preview.patch.iter().any(|line| line.text == "+second"));
+    assert!(has_line(&app.preview.patch, "+second"));
 }
 
 #[test]
@@ -944,8 +965,7 @@ fn tab_switches_preview_and_full_screen_and_keeps_directory_navigation() {
     assert!(text.contains("변경 전 | Kotlin"));
     assert!(!text.contains("..."));
     let selected = app.tree.current().unwrap().path.clone();
-    app.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Enter);
     let text = render(&mut app, &mut terminal);
     assert!(text.contains("변경 전 | Kotlin"));
     assert!(text.contains("변경 후 | Kotlin"));
@@ -954,29 +974,342 @@ fn tab_switches_preview_and_full_screen_and_keeps_directory_navigation() {
     assert!(!text.contains("--- a/"));
     assert!(!text.contains("+++ b/"));
     app.scroll = 8;
-    app.handle(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Tab);
     assert!(app.focus == Focus::Files);
     assert_eq!(app.tree.current().unwrap().path, selected);
-    app.handle(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Left);
     assert_eq!(
         app.tree.current().unwrap().path,
         Path::new(path).parent().unwrap().parent().unwrap()
     );
-    app.handle(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Left);
     assert_eq!(app.tree.current().unwrap().kind, COLLAPSED);
     refresh(&mut app);
     assert_eq!(app.tree.current().unwrap().kind, COLLAPSED);
-    app.handle(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Tab);
     render(&mut app, &mut terminal);
     assert_eq!(app.scroll, 8);
-    app.handle(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Tab);
     assert_eq!(app.tree.current().unwrap().kind, COLLAPSED);
-    app.handle(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
-        .unwrap();
+    press(&mut app, KeyCode::Right);
     assert_eq!(app.tree.current().unwrap().kind, EXPANDED);
+}
+
+#[test]
+fn merge_base_comparison_hides_changes_the_base_branch_made_later() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.rs", "base\n");
+    fixture.commit();
+    fixture.git(&["checkout", "-b", "feature"]);
+    fixture.write("src/a.rs", "feature\n");
+    fixture.commit();
+    fixture.git(&["checkout", "main"]);
+    fixture.write("main-only.txt", "main moved ahead\n");
+    fixture.commit();
+    let repo = fixture.repository();
+
+    let tips = repo.snapshot(&branches("main", "feature")).unwrap();
+    assert_eq!(
+        change_at(&tips, "main-only.txt").status,
+        ChangeStatus::Deleted
+    );
+    let merge_base = repo
+        .snapshot(&merge_base_branches("main", "feature"))
+        .unwrap();
+    let paths: Vec<_> = merge_base.changes.iter().map(Change::label).collect();
+    assert_eq!(paths, ["src/a.rs"]);
+    let patch = repo
+        .patch(
+            &merge_base,
+            &merge_base.changes[0],
+            Whitespace::Compared,
+            ContextLines::default(),
+        )
+        .unwrap();
+    assert!(has_line(&patch, "-base") && has_line(&patch, "+feature"));
+
+    let mut app = App::new(
+        repo,
+        merge_base_branches("main", "feature"),
+        TestFiles::Hidden,
+    )
+    .unwrap();
+    assert_eq!(app.snapshot.changes.len(), 1);
+    assert!(app.mode.label().contains("merge-base"));
+    app.handle(key('m')).unwrap();
+    assert_eq!(app.mode, branches("main", "feature"));
+    assert_eq!(app.snapshot.changes.len(), 2);
+    assert!(app.mode.label().contains("tip"));
+    app.handle(key('m')).unwrap();
+    assert_eq!(app.mode, merge_base_branches("main", "feature"));
+    assert_eq!(app.snapshot.changes.len(), 1);
+
+    fixture.git(&["checkout", "main"]);
+    fixture.write("main-only.txt", "main moved again\n");
+    fixture.commit();
+    refresh(&mut app);
+    assert_eq!(app.snapshot.changes.len(), 1);
+}
+
+#[test]
+fn unrelated_histories_report_the_missing_merge_base_and_still_compare_tips() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.rs", "main\n");
+    fixture.commit();
+    fixture.git(&["checkout", "--orphan", "island"]);
+    fixture.write("src/a.rs", "island\n");
+    fixture.commit();
+    let repo = fixture.repository();
+    let error = repo
+        .snapshot(&merge_base_branches("main", "island"))
+        .err()
+        .unwrap();
+    let message = format!("{error:#}");
+    assert!(message.contains("main") && message.contains("island"));
+    assert!(message.contains("merge-base") && message.contains("--tips"));
+
+    let mut app = App::new(repo, branches("main", "island"), TestFiles::Hidden).unwrap();
+    assert!(has_line(&app.preview.patch, "+island"));
+    assert!(app.handle(key('m')).is_err());
+    assert_eq!(app.mode, branches("main", "island"));
+    assert_eq!(app.branch_base, BranchBase::Tip);
+    assert!(has_line(&app.preview.patch, "+island"));
+
+    app.handle(key('w')).unwrap();
+    app.handle(key('m')).unwrap();
+    assert_eq!(app.branch_base, BranchBase::MergeBase);
+    assert_eq!(app.mode, Mode::Working);
+    app.handle(key('b')).unwrap();
+    type_text(&mut app, "main");
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, "island");
+    assert!(
+        app.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_err()
+    );
+    assert_eq!(app.mode, Mode::Working);
+}
+
+/// main.rs가 키 하나를 처리한 뒤 하는 저장을 그대로 따라 한다.
+fn press_and_save(app: &mut App, settings: &Settings, ch: char) {
+    let scope = app.review_scope();
+    app.handle(key(ch)).unwrap();
+    crate::sync_reviews(app, settings, &scope).unwrap();
+}
+
+fn reopened(fixture: &Fixture, settings_path: &Path, mode: Mode) -> (App, Settings) {
+    let settings = Settings::open(settings_path).unwrap();
+    let mut app = App::new(fixture.repository(), mode, TestFiles::Hidden).unwrap();
+    app.load_reviews(settings.reviews(&app.review_scope()).unwrap());
+    (app, settings)
+}
+
+#[test]
+fn review_marks_persist_and_clear_when_the_file_content_changes() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.rs", "a\n");
+    fixture.write("src/b.rs", "b\n");
+    fixture.write("src/c.rs", "c\n");
+    fixture.commit();
+    fixture.write("src/a.rs", "a changed\n");
+    fixture.write("src/b.rs", "b changed\n");
+    fixture.write("src/new.rs", "untracked\n");
+    fixture.git(&["add", "src/b.rs"]);
+    let settings_path = fixture.root.join(".git/diff-tui-settings.db");
+
+    let (mut app, settings) = reopened(&fixture, &settings_path, Mode::Working);
+    assert_eq!(app.review_progress(), (0, 3));
+    for _ in 0..3 {
+        press_and_save(&mut app, &settings, 'x');
+        press_and_save(&mut app, &settings, 'n');
+    }
+    assert_eq!(app.review_progress(), (3, 3));
+    press_and_save(&mut app, &settings, 'x');
+    assert_eq!(app.review_progress(), (2, 3));
+    press_and_save(&mut app, &settings, 'x');
+    assert_eq!(app.review_progress(), (3, 3));
+    app.handle(key('N')).unwrap();
+    assert_eq!(app.notice.as_deref(), Some("리뷰하지 않은 파일이 없습니다"));
+
+    press_and_save(&mut app, &settings, '+');
+    press_and_save(&mut app, &settings, 'W');
+    assert_eq!(app.review_progress(), (3, 3));
+    press_and_save(&mut app, &settings, 's');
+    assert_eq!(app.review_progress(), (0, 1));
+    press_and_save(&mut app, &settings, 'w');
+    assert_eq!(app.review_progress(), (3, 3));
+    drop((app, settings));
+
+    let (mut app, settings) = reopened(&fixture, &settings_path, Mode::Working);
+    assert_eq!(app.review_progress(), (3, 3));
+    let (staged, _) = reopened(&fixture, &settings_path, Mode::Staged);
+    assert_eq!(staged.review_progress(), (0, 1));
+
+    fixture.write("src/a.rs", "a changed again\n");
+    fixture.write("src/new.rs", "untracked, edited\n");
+    fixture.git(&["add", "src/a.rs"]);
+    refresh(&mut app);
+    assert_eq!(app.review_progress(), (1, 3));
+    let reviewed: Vec<_> = app
+        .visible
+        .iter()
+        .filter(|&&index| app.is_reviewed(index))
+        .map(|&index| app.snapshot.change(index).label())
+        .collect();
+    assert_eq!(reviewed, ["src/b.rs"]);
+    press(&mut app, KeyCode::Char('g'));
+    app.handle(key('N')).unwrap();
+    assert_eq!(app.selected().unwrap().label(), "src/new.rs");
+    app.handle(key('N')).unwrap();
+    assert_eq!(app.selected().unwrap().label(), "src/a.rs");
+    app.handle(key('P')).unwrap();
+    assert_eq!(app.selected().unwrap().label(), "src/new.rs");
+
+    fixture.write("src/a.rs", "a changed\n");
+    fixture.git(&["add", "src/a.rs"]);
+    refresh(&mut app);
+    assert_eq!(app.review_progress(), (2, 3));
+    drop((app, settings));
+
+    let (mut app, _) = reopened(&fixture, &settings_path, Mode::Working);
+    assert_eq!(app.review_progress(), (2, 3));
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let screen = crate::ui::screen_text(terminal.backend().buffer());
+    assert!(screen.contains("리뷰 2/3"), "{screen}");
+    assert!(screen.contains("[문맥 3줄]"));
+    assert!(screen.contains("✓ a.rs") && screen.contains("✓ b.rs"));
+    assert!(screen.contains("? new.rs"));
+}
+
+#[test]
+fn review_marks_follow_branch_commits_and_are_shared_by_both_bases() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.rs", "a\n");
+    fixture.write("src/b.rs", "b\n");
+    fixture.commit();
+    fixture.git(&["checkout", "-b", "feature"]);
+    fixture.write("src/a.rs", "a feature\n");
+    fixture.write("src/b.rs", "b feature\n");
+    fixture.commit();
+    let settings_path = fixture.root.join(".git/diff-tui-settings.db");
+    let mode = merge_base_branches("main", "feature");
+
+    let (mut app, settings) = reopened(&fixture, &settings_path, mode.clone());
+    press_and_save(&mut app, &settings, 'x');
+    press_and_save(&mut app, &settings, 'n');
+    press_and_save(&mut app, &settings, 'x');
+    assert_eq!(app.review_progress(), (2, 2));
+    press_and_save(&mut app, &settings, 'm');
+    assert_eq!(app.review_progress(), (2, 2));
+
+    fixture.write("src/b.rs", "b feature, second commit\n");
+    fixture.commit();
+    refresh(&mut app);
+    assert_eq!(app.review_progress(), (1, 2));
+    drop((app, settings));
+
+    let (app, _) = reopened(&fixture, &settings_path, mode);
+    assert_eq!(app.review_progress(), (1, 2));
+    assert!(app.is_reviewed(app.visible[0]));
+}
+
+#[test]
+fn context_lines_change_the_patch_but_not_counts_or_content_ids() {
+    let fixture = Fixture::new();
+    let lines: Vec<String> = (1..=60).map(|number| format!("line {number}")).collect();
+    fixture.write("src/a.rs", lines.join("\n") + "\n");
+    fixture.commit();
+    let mut edited = lines.clone();
+    edited[29] = "line 30 edited".into();
+    fixture.write("src/a.rs", edited.join("\n") + "\n");
+    fixture.write("src/new.rs", "untracked\n");
+
+    let mut app = App::new(fixture.repository(), Mode::Working, TestFiles::Hidden).unwrap();
+    let counts = app.snapshot.line_counts.clone();
+    let content_ids = app.snapshot.content_ids.clone();
+    let context_rows = |app: &App| {
+        app.preview
+            .patch
+            .iter()
+            .filter(|line| line.kind == LineKind::Context)
+            .count()
+    };
+    assert_eq!(context_rows(&app), 6);
+    app.handle(key('+')).unwrap();
+    assert_eq!(app.context, ContextLines::Lines(10));
+    assert_eq!(context_rows(&app), 20);
+    app.handle(key('=')).unwrap();
+    assert_eq!(context_rows(&app), 50);
+    app.handle(key('+')).unwrap();
+    assert_eq!(app.context, ContextLines::WholeFile);
+    assert_eq!(context_rows(&app), 59);
+    app.handle(key('+')).unwrap();
+    assert_eq!(context_rows(&app), 59);
+    refresh(&mut app);
+    assert_eq!(context_rows(&app), 59);
+    assert_eq!(app.snapshot.line_counts, counts);
+    assert_eq!(app.snapshot.content_ids, content_ids);
+    app.handle(key('n')).unwrap();
+    assert!(has_line(&app.preview.patch, "+untracked"));
+    app.handle(key('p')).unwrap();
+    for _ in 0..4 {
+        app.handle(key('-')).unwrap();
+    }
+    assert_eq!(app.context, ContextLines::default());
+    assert_eq!(context_rows(&app), 6);
+
+    app.set_context(ContextLines::Lines(0));
+    assert_eq!(context_rows(&app), 0);
+    assert!(has_line(&app.preview.patch, "+line 30 edited"));
+}
+
+#[test]
+fn content_ids_identify_both_sides_in_every_comparison() {
+    let fixture = Fixture::new();
+    fixture.write("src/a.rs", "a\n");
+    fixture.write("src/gone.rs", "gone\n");
+    fixture.commit();
+    fixture.write("src/a.rs", "a changed\n");
+    fs::remove_file(fixture.root.join("src/gone.rs")).unwrap();
+    fixture.write("src/new.rs", "untracked\n");
+    let repo = fixture.repository();
+    let blob = |content: &str| {
+        fixture.write(".git/blob", content);
+        fixture.git(&["hash-object", ".git/blob"]).trim().to_owned()
+    };
+    let id_of = |mode: &Mode, path: &str| {
+        let snapshot = repo.snapshot(mode).unwrap();
+        let position = snapshot
+            .changes
+            .iter()
+            .position(|change| change.path == Path::new(path))
+            .unwrap();
+        snapshot.content_ids[position].clone()
+    };
+    let (old, new) = (blob("a\n"), blob("a changed\n"));
+    assert_eq!(
+        id_of(&Mode::Working, "src/a.rs"),
+        format!("100644 100644 {old} {new}")
+    );
+    assert_eq!(
+        id_of(&Mode::Unstaged, "src/a.rs"),
+        id_of(&Mode::Working, "src/a.rs")
+    );
+    assert_eq!(
+        id_of(&Mode::Working, "src/new.rs"),
+        format!("untracked {}", blob("untracked\n"))
+    );
+    assert!(id_of(&Mode::Working, "src/gone.rs").starts_with("100644 000000 "));
+    fixture.git(&["add", "src/a.rs"]);
+    assert_eq!(
+        id_of(&Mode::Staged, "src/a.rs"),
+        format!("100644 100644 {old} {new}")
+    );
+    assert_eq!(
+        id_of(&Mode::Working, "src/a.rs"),
+        id_of(&Mode::Staged, "src/a.rs")
+    );
 }

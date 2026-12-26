@@ -39,6 +39,11 @@ pub(crate) fn descendant_ids(todos: &[Todo], id: TodoId) -> Vec<TodoId> {
         .collect()
 }
 
+/// `id` followed by all of its descendants, in list order.
+pub(crate) fn subtree_ids(todos: &[Todo], id: TodoId) -> Vec<TodoId> {
+    iter::once(id).chain(descendant_ids(todos, id)).collect()
+}
+
 pub(crate) fn subtree_height(todos: &[Todo], id: TodoId) -> usize {
     1 + children(todos, id)
         .map(|c| subtree_height(todos, c.id))
@@ -55,8 +60,9 @@ pub(crate) fn child_progress(todos: &[Todo], id: TodoId) -> ChildProgress {
 
 pub(crate) fn completion_updates(todos: &[Todo], id: TodoId, done: bool) -> Vec<(TodoId, bool)> {
     let reopened_ancestors = (!done).then(|| ancestors(todos, id).map(|a| (a.id, false)));
-    iter::once((id, done))
-        .chain(descendant_ids(todos, id).into_iter().map(|d| (d, done)))
+    subtree_ids(todos, id)
+        .into_iter()
+        .map(|subtree_id| (subtree_id, done))
         .chain(reopened_ancestors.into_iter().flatten())
         .collect()
 }

@@ -15,7 +15,11 @@ use two_face::re_exports::syntect::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{appearance::Appearance, git::escape_controls, wrap::Code};
+use crate::{
+    appearance::{Appearance, Palette},
+    git::escape_controls,
+    wrap::Code,
+};
 
 const PLAIN_TEXT: &str = "Plain Text";
 
@@ -53,7 +57,7 @@ impl SyntaxEngine {
             Self {
                 syntaxes: two_face::syntax::extra_newlines(),
                 themes: Appearance::ALL
-                    .map(|appearance| themes[appearance.palette().syntax].clone()),
+                    .map(|appearance| themes[Palette::of(appearance).syntax].clone()),
             }
         })
     }
@@ -92,82 +96,122 @@ impl SyntaxEngine {
         };
         let syntax = self.syntax(path, source.lines().next().unwrap_or_default());
         let highlighter = Highlighter::new(self.theme(appearance));
-        let brackets = &appearance.palette().brackets;
         let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
         let mut parser = ParseState::new(syntax);
-        let mut scopes = ScopeStack::new();
-        let non_code_scopes = parse_scopes(&NON_CODE_SCOPES)?;
-        let function_scopes = parse_scopes(&FUNCTION_DECLARATION_SCOPES)?;
-        let call_scopes = parse_scopes(&FUNCTION_CALL_SCOPE)?;
-        let type_scopes = parse_scopes(&TYPE_DECLARATION_SCOPES)?;
-        let colorize_brackets = syntax.name != PLAIN_TEXT;
-        let mut enclosing_function = None;
-        let mut open_brackets = Vec::new();
+        let mut context = CodeContext::new(syntax, appearance)?;
         let lines_through_last_wanted = source.split_inclusive('\n').take(last_wanted);
         for (index, line) in lines_through_last_wanted.enumerate() {
             let number = index + 1;
-            let is_wanted = wanted_lines.contains(&number);
+            let mut wanted_spans = wanted_lines.contains(&number).then(Vec::new);
             let ops = parser.parse_line(line, &self.syntaxes)?;
             let mut pending_ops = ops.iter().peekable();
-            let mut spans = Vec::new();
             for (style, text, range) in
                 RangedHighlightIterator::new(&mut highlight_state, &ops, line, &highlighter)
             {
                 while let Some((_, op)) = pending_ops.next_if(|(at, _)| *at <= range.start) {
-                    scopes.apply(op)?;
+                    context.scopes.apply(op)?;
                 }
-                let span_style = terminal_style(style);
-                let text = text.trim_end_matches(['\n', '\r']);
-                let is_code = colorize_brackets && !has_scope(&scopes, &non_code_scopes);
-                if is_code && !text.trim().is_empty() {
-                    if has_scope(&scopes, &function_scopes) && !has_scope(&scopes, &call_scopes) {
-                        enclosing_function = Some(escape_controls(line.trim()));
-                    } else if has_scope(&scopes, &type_scopes) {
-                        enclosing_function = None;
-                    }
-                }
-                let mut plain_start = 0;
-                if is_code {
-                    for (offset, grapheme) in text.grapheme_indices(true) {
-                        let Some(ch) = grapheme.chars().next() else {
-                            continue;
-                        };
-                        let Some(depth) = bracket_depth(&mut open_brackets, ch) else {
-                            continue;
-                        };
-                        if is_wanted {
-                            if plain_start < offset {
-                                spans.push(Span::styled(
-                                    escape_controls(&text[plain_start..offset]),
-                                    span_style,
-                                ));
-                            }
-                            spans.push(Span::styled(
-                                escape_controls(grapheme),
-                                span_style.fg(brackets[depth % brackets.len()]),
-                            ));
-                            plain_start = offset + grapheme.len();
-                        }
-                    }
-                }
-                if is_wanted && plain_start < text.len() {
-                    spans.push(Span::styled(
-                        escape_controls(&text[plain_start..]),
-                        span_style,
-                    ));
-                }
+                context.visit(
+                    line,
+                    text.trim_end_matches(['\n', '\r']),
+                    terminal_style(style),
+                    wanted_spans.as_mut(),
+                );
             }
             for (_, op) in pending_ops {
-                scopes.apply(op)?;
+                context.scopes.apply(op)?;
             }
-            if is_wanted {
+            if let Some(spans) = wanted_spans {
                 result.lines.insert(number, Code::styled(spans));
-                if let Some(function) = &enclosing_function {
+                if let Some(function) = &context.enclosing_function {
                     result.enclosing_functions.insert(number, function.clone());
                 }
             }
         }
         Ok(result)
+    }
+}
+
+/// 소스를 처음부터 훑으며 줄 사이에 이어지는 문맥(스코프, 열린 괄호, 감싸는 함수)을 따라간다.
+struct CodeContext {
+    scopes: ScopeStack,
+    open_brackets: Vec<char>,
+    enclosing_function: Option<String>,
+    colorize_brackets: bool,
+    bracket_colors: &'static [Color],
+    non_code_scopes: Vec<Scope>,
+    function_scopes: Vec<Scope>,
+    call_scopes: Vec<Scope>,
+    type_scopes: Vec<Scope>,
+}
+
+impl CodeContext {
+    fn new(syntax: &SyntaxReference, appearance: Appearance) -> Result<Self> {
+        Ok(Self {
+            scopes: ScopeStack::new(),
+            open_brackets: Vec::new(),
+            enclosing_function: None,
+            colorize_brackets: syntax.name != PLAIN_TEXT,
+            bracket_colors: &Palette::of(appearance).brackets,
+            non_code_scopes: parse_scopes(&NON_CODE_SCOPES)?,
+            function_scopes: parse_scopes(&FUNCTION_DECLARATION_SCOPES)?,
+            call_scopes: parse_scopes(&FUNCTION_CALL_SCOPE)?,
+            type_scopes: parse_scopes(&TYPE_DECLARATION_SCOPES)?,
+        })
+    }
+
+    /// 강조 구간 하나를 문맥에 반영한다. 괄호 깊이는 표시하지 않는 줄에서도 이어지므로,
+    /// `spans`가 없어도 끝까지 훑는다.
+    fn visit(
+        &mut self,
+        line: &str,
+        text: &str,
+        style: Style,
+        mut spans: Option<&mut Vec<Span<'static>>>,
+    ) {
+        let is_code = self.colorize_brackets && !has_scope(&self.scopes, &self.non_code_scopes);
+        if is_code && !text.trim().is_empty() {
+            self.track_enclosing_function(line);
+        }
+        let mut plain_start = 0;
+        if is_code {
+            for (offset, grapheme) in text.grapheme_indices(true) {
+                let Some(depth) = grapheme
+                    .chars()
+                    .next()
+                    .and_then(|ch| bracket_depth(&mut self.open_brackets, ch))
+                else {
+                    continue;
+                };
+                let Some(spans) = spans.as_deref_mut() else {
+                    continue;
+                };
+                if plain_start < offset {
+                    spans.push(Span::styled(
+                        escape_controls(&text[plain_start..offset]),
+                        style,
+                    ));
+                }
+                let color = self.bracket_colors[depth % self.bracket_colors.len()];
+                spans.push(Span::styled(escape_controls(grapheme), style.fg(color)));
+                plain_start = offset + grapheme.len();
+            }
+        }
+        if let Some(spans) = spans
+            && plain_start < text.len()
+        {
+            spans.push(Span::styled(escape_controls(&text[plain_start..]), style));
+        }
+    }
+
+    fn track_enclosing_function(&mut self, line: &str) {
+        let declares_function = has_scope(&self.scopes, &self.function_scopes)
+            && !has_scope(&self.scopes, &self.call_scopes);
+        if declares_function {
+            self.enclosing_function = Some(escape_controls(line.trim()));
+        } else if has_scope(&self.scopes, &self.type_scopes) {
+            self.enclosing_function = None;
+        }
     }
 }
 

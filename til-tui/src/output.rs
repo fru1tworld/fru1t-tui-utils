@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 
-use crate::domain::TilEntry;
+use crate::domain::{DateGroup, TilEntry};
 
 pub(crate) fn format_day_as_markdown(date: NaiveDate, entries: &[TilEntry]) -> String {
     let mut out = format!("- {date}\n");
@@ -23,6 +23,15 @@ pub(crate) fn format_day_as_markdown(date: NaiveDate, entries: &[TilEntry]) -> S
         }
     }
     out
+}
+
+/// 여러 날을 하루 출력 형식 그대로 날짜순으로 이어 붙인다. 기록이 없는 날은 건너뛴다.
+pub(crate) fn format_days_as_markdown(groups: &[DateGroup]) -> String {
+    groups
+        .iter()
+        .filter(|group| !group.entries.is_empty())
+        .map(|group| format_day_as_markdown(group.date, &group.entries))
+        .collect()
 }
 
 #[cfg(test)]
@@ -56,5 +65,39 @@ mod tests {
                 "    - 확인할 점\n",
             )
         );
+    }
+
+    #[test]
+    fn days_are_joined_under_their_own_date_and_empty_days_are_skipped() {
+        let entry = |id, content: &str| TilEntry {
+            id: EntryId(id),
+            content: content.into(),
+            recorded_at: 0,
+        };
+        let group = |day, entries| DateGroup {
+            date: NaiveDate::from_ymd_opt(2026, 9, day).unwrap(),
+            entries,
+        };
+        let groups = [
+            group(1, vec![entry(1, "월요일 기록")]),
+            group(2, Vec::new()),
+            group(
+                3,
+                vec![entry(2, "수요일 기록\n이어지는 줄"), entry(3, "둘째")],
+            ),
+        ];
+
+        assert_eq!(
+            format_days_as_markdown(&groups),
+            concat!(
+                "- 2026-09-01\n",
+                "  - 월요일 기록\n",
+                "- 2026-09-03\n",
+                "  - 수요일 기록\n",
+                "    이어지는 줄\n",
+                "  - 둘째\n",
+            )
+        );
+        assert_eq!(format_days_as_markdown(&[group(4, Vec::new())]), "");
     }
 }

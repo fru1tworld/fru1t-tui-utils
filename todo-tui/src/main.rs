@@ -5,6 +5,8 @@ mod db;
 mod dialog;
 mod domain;
 mod error;
+mod filter;
+mod theme;
 mod tree;
 mod ui;
 

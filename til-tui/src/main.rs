@@ -21,6 +21,8 @@ use ratatui::{
     crossterm::event::{self, Event, KeyEventKind},
 };
 
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
 fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
     if let Some(command) = cli.command {
@@ -39,17 +41,16 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<Option<String>> {
-    let sync_interval = Duration::from_secs(1);
     let mut last_sync = Instant::now();
 
     loop {
-        if last_sync.elapsed() >= sync_interval {
+        if last_sync.elapsed() >= SYNC_INTERVAL {
             app.sync_external_changes()?;
             last_sync = Instant::now();
         }
         terminal.draw(|frame| ui::render(frame, app))?;
 
-        let wait = sync_interval.saturating_sub(last_sync.elapsed());
+        let wait = SYNC_INTERVAL.saturating_sub(last_sync.elapsed());
         if !event::poll(wait)? {
             continue;
         }

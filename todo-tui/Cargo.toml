@@ -13,6 +13,7 @@ tui-kit.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+derive_more.workspace = true
 ratatui.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -20,3 +21,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tui-input.workspace = true
 unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

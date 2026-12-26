@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use textwrap::{Options, WordSeparator, WordSplitter};
 
 /// Wraps `text` to `width` columns, keeping each source line and Hangul words intact.
@@ -8,13 +10,13 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
         .word_splitter(WordSplitter::NoHyphenation);
     text.split('\n')
         .flat_map(|line| {
-            let chunks = textwrap::wrap(line.trim_end_matches('\r'), &options);
+            let mut chunks = textwrap::wrap(line.trim_end_matches('\r'), &options);
             if chunks.is_empty() {
-                vec![String::new()]
-            } else {
-                chunks.into_iter().map(|chunk| chunk.into_owned()).collect()
+                chunks.push(Cow::Borrowed(""));
             }
+            chunks
         })
+        .map(Cow::into_owned)
         .collect()
 }
 

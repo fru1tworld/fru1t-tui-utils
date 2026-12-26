@@ -1,15 +1,15 @@
 use std::path::Path;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+use tui_kit::appearance::{self, Appearance};
+use tui_kit::search::contains_ignore_case;
 use tui_kit::sqlite;
 
-use crate::appearance::Appearance;
 use crate::domain::{EntryId, TilEntry, validate_content};
 use crate::error::{Error, Result};
 
 const MIGRATIONS: &[sqlite::Migration] = &[create_entries, create_settings];
-const APPEARANCE_KEY: &str = "appearance";
 
 pub(crate) struct SqliteTilRepository {
     connection: Connection,
@@ -43,24 +43,11 @@ impl SqliteTilRepository {
     }
 
     pub(crate) fn appearance(&self) -> Result<Option<Appearance>> {
-        let value: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                [APPEARANCE_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(value.as_deref().and_then(Appearance::from_label))
+        Ok(appearance::load(&self.connection)?)
     }
 
     pub(crate) fn save_appearance(&self, appearance: Appearance) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [APPEARANCE_KEY, appearance.label()],
-        )?;
-        Ok(())
+        Ok(appearance::save(&self.connection, appearance)?)
     }
 
     pub(crate) fn entries_on(&self, date: NaiveDate) -> Result<Vec<TilEntry>> {
@@ -82,6 +69,30 @@ impl SqliteTilRepository {
         )?;
         let rows = statement.query_map((start_timestamp, end_timestamp), til_entry_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 본문에 `query`가 들어 있는 기록을 최신순으로 찾는다. 빈 검색어는 아무것도 찾지 않는다.
+    ///
+    /// SQLite `LIKE`는 ASCII 문자만 대소문자를 무시하고 `%`, `_`를 와일드카드로 읽으므로
+    /// 비교는 Rust에서 한다.
+    pub(crate) fn search(&self, query: &str) -> Result<Vec<TilEntry>> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT id, text, created_at
+             FROM entries
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], til_entry_from_row)?;
+        let mut matches = Vec::new();
+        for entry in rows {
+            let entry = entry?;
+            if contains_ignore_case(&entry.content, query) {
+                matches.push(entry);
+            }
+        }
+        Ok(matches)
     }
 
     pub(crate) fn create_on(&self, date: NaiveDate, content: &str) -> Result<TilEntry> {
@@ -146,7 +157,7 @@ impl SqliteTilRepository {
         Ok(entry)
     }
 
-    fn find(&self, id: EntryId) -> Result<TilEntry> {
+    pub(crate) fn find(&self, id: EntryId) -> Result<TilEntry> {
         self.connection
             .query_row(
                 "SELECT id, text, created_at FROM entries WHERE id = ?1",
@@ -282,6 +293,84 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["월요일", "일요일"]
         );
+    }
+
+    fn search_contents(repository: &SqliteTilRepository, query: &str) -> Vec<String> {
+        repository
+            .search(query)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.content)
+            .collect()
+    }
+
+    #[test]
+    fn search_ignores_case_beyond_ascii_and_matches_hangul() {
+        let repository = repository();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        repository.create_on(date, "ÉCOLE 메모").unwrap();
+        repository.create_on(date, "SQLite WAL 모드").unwrap();
+        repository.create_on(date, "서로게이트 페어").unwrap();
+
+        assert_eq!(search_contents(&repository, "école"), ["ÉCOLE 메모"]);
+        assert_eq!(
+            search_contents(&repository, "sqlite wal"),
+            ["SQLite WAL 모드"]
+        );
+        assert_eq!(
+            search_contents(&repository, "게이트 페"),
+            ["서로게이트 페어"]
+        );
+        assert!(search_contents(&repository, "없는 말").is_empty());
+    }
+
+    #[test]
+    fn search_treats_like_wildcards_as_plain_text() {
+        let repository = repository();
+        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        repository.create_on(date, "커버리지 100% 달성").unwrap();
+        repository.create_on(date, "snake_case 규칙").unwrap();
+        repository.create_on(date, "평범한 기록").unwrap();
+
+        assert_eq!(search_contents(&repository, "%"), ["커버리지 100% 달성"]);
+        assert_eq!(search_contents(&repository, "_"), ["snake_case 규칙"]);
+        assert_eq!(
+            search_contents(&repository, "0% 달"),
+            ["커버리지 100% 달성"]
+        );
+    }
+
+    #[test]
+    fn search_spans_every_date_newest_first_and_ignores_an_empty_query() {
+        let repository = repository();
+        let older = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        let newer = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        repository.create_on(older, "락 순서 1").unwrap();
+        repository.create_on(newer, "락 순서 2").unwrap();
+        repository
+            .create_on(newer, "락 순서 3\n둘째 줄의 데드락")
+            .unwrap();
+
+        assert_eq!(
+            search_contents(&repository, "락 순서"),
+            ["락 순서 3\n둘째 줄의 데드락", "락 순서 2", "락 순서 1"]
+        );
+        assert_eq!(search_contents(&repository, "데드락").len(), 1);
+        assert!(search_contents(&repository, "").is_empty());
+    }
+
+    #[test]
+    fn appearance_saved_by_an_earlier_version_is_still_read() {
+        let repository = repository();
+        repository
+            .connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('appearance', 'light')",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(repository.appearance().unwrap(), Some(Appearance::Light));
     }
 
     #[test]

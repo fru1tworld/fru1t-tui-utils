@@ -1,9 +1,9 @@
-use clap::{Parser, Subcommand};
-
 use anyhow::{Context, anyhow, bail};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
 
 use crate::db::Store;
-use crate::domain::{ProjectId, Todo, TodoId};
+use crate::domain::{Project, ProjectId, Todo, TodoId};
 use crate::tree::{self, MAX_DEPTH};
 
 #[derive(Parser)]
@@ -58,6 +58,14 @@ pub(crate) enum Command {
         /// 할 일 ID
         id: i64,
     },
+    /// 다른 프로젝트로 옮기기 (하위 목표 포함, 최상위로 들어감)
+    #[command(name = "mv")]
+    Move {
+        /// 할 일 ID
+        id: i64,
+        /// 옮길 프로젝트 이름
+        project: String,
+    },
     /// 내용 수정
     Edit {
         /// 할 일 ID
@@ -88,13 +96,9 @@ pub(crate) fn run(cmd: Command) -> anyhow::Result<()> {
                 None => store.list_all_todos()?,
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&todos)?);
+                print_json(&todos)?;
             } else {
-                for t in &todos {
-                    let check = if t.done { "x" } else { " " };
-                    let indent = "  ".repeat(tree::depth(&todos, t.id));
-                    println!("{indent}[{check}] #{} {}", t.id, t.text);
-                }
+                print_todos(&todos);
             }
         }
         Command::Add {
@@ -102,13 +106,8 @@ pub(crate) fn run(cmd: Command) -> anyhow::Result<()> {
             project,
             parent,
         } => {
-            let parent_id = parent.map(TodoId);
-            let todos = store.list_all_todos()?;
-            let project_id = resolve_target_project(&store, &todos, project.as_deref(), parent_id)?;
-            if let Some(parent_id) = parent_id {
-                ensure_accepts_child(&todos, parent_id)?;
-            }
-            println!("{}", store.add_todo(&text, parent_id, project_id)?);
+            let id = add_todo(&store, &text, project.as_deref(), parent.map(TodoId))?;
+            println!("{id}");
         }
         Command::Subtask { parent_id, text } => {
             let parent_id = TodoId(parent_id);
@@ -118,15 +117,14 @@ pub(crate) fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Done { id } => set_done_with_tree_rules(&store, TodoId(id), true)?,
         Command::Undone { id } => set_done_with_tree_rules(&store, TodoId(id), false)?,
         Command::Delete { id } => store.delete_todo(TodoId(id))?,
+        Command::Move { id, project } => move_to_project(&store, TodoId(id), &project)?,
         Command::Edit { id, text } => store.update_todo_text(TodoId(id), &text)?,
         Command::Projects { json } => {
             let projects = store.list_projects()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&projects)?);
+                print_json(&projects)?;
             } else {
-                for p in &projects {
-                    println!("#{} {}", p.id, p.name);
-                }
+                print_projects(&projects);
             }
         }
         Command::AddProject { name } => {
@@ -134,6 +132,39 @@ pub(crate) fn run(cmd: Command) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn print_todos(todos: &[Todo]) {
+    for todo in todos {
+        let indent = "  ".repeat(tree::depth(todos, todo.id));
+        let check = todo.check_mark();
+        println!("{indent}[{check}] #{} {}", todo.id, todo.text);
+    }
+}
+
+fn print_projects(projects: &[Project]) {
+    for project in projects {
+        println!("#{} {}", project.id, project.name);
+    }
+}
+
+fn add_todo(
+    store: &Store,
+    text: &str,
+    project_name: Option<&str>,
+    parent_id: Option<TodoId>,
+) -> anyhow::Result<TodoId> {
+    let todos = store.list_all_todos()?;
+    let project_id = resolve_target_project(store, &todos, project_name, parent_id)?;
+    if let Some(parent_id) = parent_id {
+        ensure_accepts_child(&todos, parent_id)?;
+    }
+    Ok(store.add_todo(text, parent_id, project_id)?)
 }
 
 fn find_todo(todos: &[Todo], id: TodoId) -> anyhow::Result<&Todo> {
@@ -183,12 +214,20 @@ fn set_done_with_tree_rules(store: &Store, id: TodoId, done: bool) -> anyhow::Re
     Ok(())
 }
 
+fn move_to_project(store: &Store, id: TodoId, project_name: &str) -> anyhow::Result<()> {
+    let todos = store.list_all_todos()?;
+    find_todo(&todos, id)?;
+    let project_id = resolve_project(store, project_name)?;
+    store.move_to_project(id, &tree::subtree_ids(&todos, id), project_id)?;
+    Ok(())
+}
+
 fn resolve_project(store: &Store, name: &str) -> anyhow::Result<ProjectId> {
     store
         .list_projects()?
         .iter()
-        .find(|p| p.name == name)
-        .map(|p| p.id)
+        .find(|project| project.name == name)
+        .map(|project| project.id)
         .with_context(|| format!("프로젝트 '{name}'을(를) 찾을 수 없습니다"))
 }
 
@@ -222,6 +261,47 @@ mod tests {
         let todos = store.list_all_todos().unwrap();
 
         assert!(resolve_target_project(&store, &todos, Some("업무"), Some(parent_id)).is_err());
+    }
+
+    #[test]
+    fn move_carries_the_subtree_to_the_top_of_another_project() {
+        let store = store();
+        let personal_project_id = store.list_projects().unwrap()[0].id;
+        let work_project_id = store.add_project("업무").unwrap();
+        let parent_id = store.add_todo("상위", None, personal_project_id).unwrap();
+        let child_id = store
+            .add_todo("하위", Some(parent_id), personal_project_id)
+            .unwrap();
+        let grandchild_id = store
+            .add_todo("손자", Some(child_id), personal_project_id)
+            .unwrap();
+
+        move_to_project(&store, child_id, "업무").unwrap();
+
+        let moved = store.list_todos(work_project_id).unwrap();
+        assert_eq!(
+            moved.iter().map(|todo| todo.id).collect::<Vec<_>>(),
+            [child_id, grandchild_id]
+        );
+        assert_eq!(moved[0].parent_id, None);
+        assert_eq!(
+            store
+                .list_todos(personal_project_id)
+                .unwrap()
+                .iter()
+                .map(|todo| todo.id)
+                .collect::<Vec<_>>(),
+            [parent_id]
+        );
+    }
+
+    #[test]
+    fn move_rejects_an_unknown_project() {
+        let store = store();
+        let project_id = store.list_projects().unwrap()[0].id;
+        let id = store.add_todo("할 일", None, project_id).unwrap();
+
+        assert!(move_to_project(&store, id, "없는 프로젝트").is_err());
     }
 
     #[test]

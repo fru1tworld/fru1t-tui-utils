@@ -1,31 +1,18 @@
-use std::fmt;
-
 use chrono::{DateTime, Local};
+use derive_more::Display;
 use rusqlite::Result;
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::Serialize;
 
 use crate::error::{Error, Result as AppResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub(crate) struct TodoId(pub(crate) i64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub(crate) struct ProjectId(pub(crate) i64);
-
-impl fmt::Display for TodoId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl fmt::Display for ProjectId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 impl ToSql for TodoId {
     fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
@@ -72,6 +59,11 @@ pub(crate) struct Todo {
 }
 
 impl Todo {
+    /// The character inside a plain-text checkbox: `[x]` or `[ ]`.
+    pub(crate) fn check_mark(&self) -> char {
+        if self.done { 'x' } else { ' ' }
+    }
+
     pub(crate) fn created_at_string(&self) -> String {
         DateTime::from_timestamp(self.created_at, 0).map_or_else(
             || "?".to_string(),

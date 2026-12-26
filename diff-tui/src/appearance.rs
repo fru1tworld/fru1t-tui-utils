@@ -1,12 +1,8 @@
 use ratatui::style::Color;
+pub use tui_kit::appearance::Appearance;
 use two_face::theme::EmbeddedThemeName;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub enum Appearance {
-    Dark,
-    #[default]
-    Light,
-}
+pub const DEFAULT: Appearance = Appearance::Light;
 
 pub struct Palette {
     pub added: Color,
@@ -52,38 +48,26 @@ const LIGHT: Palette = Palette {
     syntax: EmbeddedThemeName::Github,
 };
 
-impl Appearance {
-    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
+impl Palette {
+    pub fn of(appearance: Appearance) -> &'static Self {
+        match appearance {
+            Appearance::Dark => &DARK,
+            Appearance::Light => &LIGHT,
         }
     }
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Dark => "다크",
-            Self::Light => "라이트",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|theme| theme.label() == label)
-    }
-
-    pub fn palette(self) -> &'static Palette {
-        match self {
-            Self::Dark => &DARK,
-            Self::Light => &LIGHT,
-        }
+    #[test]
+    fn light_is_the_default_and_each_theme_has_its_own_palette() {
+        assert_eq!(DEFAULT, Appearance::Light);
+        assert_eq!(Palette::of(DEFAULT).syntax, EmbeddedThemeName::Github);
+        assert_eq!(
+            Palette::of(DEFAULT.toggled()).syntax,
+            EmbeddedThemeName::Nord
+        );
     }
 }
